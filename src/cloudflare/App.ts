@@ -774,7 +774,7 @@ export function compose<E extends Env>(
         else this.metadata.delete('recovery_failures')
       }
       if (remoteRunner) {
-        let state: 'busy' | 'done' = 'done'
+        let state: 'busy' | 'done' | 'failed' = 'done'
         try {
           state = await runner.resumeSession(this.env, {
             account: authority.account_id,
@@ -786,6 +786,8 @@ export function compose<E extends Env>(
           if (this.deleted) return
           if (state === 'busy') {
             restoreFailures()
+            await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+          } else if (state === 'failed') {
             await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
           }
         } catch {
@@ -3523,8 +3525,8 @@ export function compose<E extends Env>(
           () => abortSlice('recover worker hard cap'),
           workerHardCapMs,
         )
-        const work = async (): Promise<'busy' | 'done'> => {
-          let state: 'busy' | 'done' = 'done'
+        const work = async (): Promise<'busy' | 'done' | 'failed'> => {
+          let state: 'busy' | 'done' | 'failed' = 'done'
           try {
             state = await runner.resumeSession(
               env,
@@ -3539,7 +3541,7 @@ export function compose<E extends Env>(
             if (sliceAbort.signal.aborted) {
               await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
               state = 'busy'
-            } else if (state === 'busy') {
+            } else if (state === 'busy' || state === 'failed') {
               await stub
                 .armRecoveryAlarm({ delay_ms: effectiveRecoveryDelayMs })
                 .catch(() => undefined)

@@ -19,7 +19,7 @@ export type Call = {
 
 export type Runner = {
   cancel(call: Call, requestId: string): Promise<Response>
-  resume(call: Call): Promise<'busy' | 'done'>
+  resume(call: Call): Promise<'busy' | 'done' | 'failed'>
   turn(call: Call, request: Request): Promise<Response>
   warm(call: Call, request: Request): Promise<Response>
 }

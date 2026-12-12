@@ -4849,7 +4849,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       reservation?: IsolateMemory.Reservation | undefined
       signal?: AbortSignal | undefined
     } = {},
-  ): Promise<'busy' | 'done'> {
+  ): Promise<'busy' | 'done' | 'failed'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
     if (resumeOptions.signal?.aborted) return 'busy'
@@ -4889,7 +4889,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (acquired.busy) return 'busy'
       if (acquired.error || !acquired.session) {
         const status = acquired.error?.status ?? 500
-        return status >= 400 && status < 500 && status !== 408 && status !== 429 ? 'done' : 'busy'
+        return status >= 400 && status < 500 && status !== 408 && status !== 429 ? 'done' : 'failed'
       }
       const session = acquired.session
       acquiredSession = session
@@ -4902,7 +4902,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       } catch (error) {
         await evict(key, session)
         if (error instanceof RemoteSql.StaleLeaseError && error.deleted) return 'done'
-        return 'busy'
+        return 'failed'
       }
       if (acquired.crashLoop) {
         const message = 'turn failed after repeated host crashes during recovery'
@@ -5064,7 +5064,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const retireBytes = runtimeMemoryBudgetBytes
       if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
         await evict(key, session)
-      return failed ? 'busy' : 'done'
+      return failed ? 'failed' : 'done'
     } finally {
       resuming.delete(key)
       if (acquiredSession) endUse(key, acquiredSession)
@@ -5952,7 +5952,7 @@ export declare namespace create {
         reservation?: IsolateMemory.Reservation | undefined
         signal?: AbortSignal | undefined
       },
-    ): Promise<'busy' | 'done'>
+    ): Promise<'busy' | 'done' | 'failed'>
     warmCount(): number
   }
 }

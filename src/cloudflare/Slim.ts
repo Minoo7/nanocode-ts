@@ -27,8 +27,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       return runner.handleCancel(requestId, this.env, params(this.env, call))
     }
 
-    async resume(call: Objects.Call): Promise<'busy' | 'done'> {
-      let state: 'busy' | 'done' = 'done'
+    async resume(call: Objects.Call): Promise<'busy' | 'done' | 'failed'> {
+      let state: 'busy' | 'done' | 'failed' = 'done'
       try {
         state = await runner.resumeSession(
           this.env,
