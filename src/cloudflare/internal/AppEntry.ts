@@ -9,6 +9,7 @@ import * as IsolateMemory from './IsolateMemory.ts'
 export * from '../App.ts'
 
 export function create<E extends App.Env>(options: create.Options<E>): create.ReturnType<E> {
+  const locationHint = options.locationHint
   const resolved: App.create.Options<E> = {
     ...options,
     module: options.module ?? front,
@@ -22,15 +23,49 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
   class SessionRunner extends WorkerEntrypoint<E> implements Objects.Runner {
     cancel(call: Objects.Call, requestId: string): Promise<Response> {
-      return runner.handleCancel(requestId, this.env, params(this.env, call))
+      return runner.handleCancel(
+        requestId,
+        withLocationHint(this.env, locationHint),
+        params(this.env, call, locationHint),
+      )
+    }
+
+    events(call: Objects.Call, request: Request): Promise<Response> {
+      return runner.handleEvents(
+        request,
+        withLocationHint(this.env, locationHint),
+        params(this.env, call, locationHint),
+      )
+    }
+
+    evict(account: string, name: string, evictOptions?: { deferActive?: boolean }): Promise<void> {
+      return runner.evict(account, name, evictOptions)
+    }
+
+    files(call: Objects.Call, request: Request, rest: string): Promise<Response> {
+      return runner.handleFiles(
+        request,
+        withLocationHint(this.env, locationHint),
+        params(this.env, call, locationHint),
+        rest,
+      )
+    }
+
+    readTurn(call: Objects.Call, requestId: string): Promise<Response> {
+      return runner.handleReadTurn(
+        requestId,
+        withLocationHint(this.env, locationHint),
+        this.ctx,
+        params(this.env, call, locationHint),
+      )
     }
 
     async resume(call: Objects.Call): Promise<'busy' | 'done' | 'failed'> {
       let state: 'busy' | 'done' | 'failed' = 'done'
       try {
         state = await runner.resumeSession(
-          this.env,
-          params(this.env, call),
+          withLocationHint(this.env, locationHint),
+          params(this.env, call, locationHint),
           {},
           { maxDurationMs: resolved.recoverSliceMs ?? 20_000 },
         )
@@ -46,22 +81,101 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       return state
     }
 
+    sideQuestion(call: Objects.Call, request: Request): Promise<Response> {
+      return runner.handleSideQuestion(
+        request,
+        withLocationHint(this.env, locationHint),
+        params(this.env, call, locationHint),
+      )
+    }
+
+    subagents(
+      call: Objects.Call,
+      request: Request,
+      item?: string,
+      action?: string,
+    ): Promise<Response> {
+      return runner.handleSubagents(
+        request,
+        withLocationHint(this.env, locationHint),
+        this.ctx,
+        params(this.env, call, locationHint),
+        item,
+        action,
+      )
+    }
+
     turn(call: Objects.Call, request: Request): Promise<Response> {
-      return runner.handleTurn(request, this.env, undefined, params(this.env, call))
+      return runner.handleTurn(
+        request,
+        withLocationHint(this.env, locationHint),
+        undefined,
+        params(this.env, call, locationHint),
+      )
     }
 
     warm(call: Objects.Call, request: Request): Promise<Response> {
-      return runner.handleWarm(request, this.env, params(this.env, call))
+      return runner.handleWarm(
+        request,
+        withLocationHint(this.env, locationHint),
+        params(this.env, call, locationHint),
+      )
+    }
+
+    async warmCount(): Promise<number> {
+      return runner.warmCount()
     }
   }
 
-  return { ...composed, SessionRunner }
+  return {
+    ...composed,
+    deleteSession: (env, target) =>
+      composed.deleteSession(withLocationHint(env, locationHint), target),
+    fetch: (request, env, ctx) => composed.fetch(request, withLocationHint(env, locationHint), ctx),
+    SessionRunner,
+  }
 }
 
-function params(env: App.Env, call: Objects.Call): AppRunner.SessionParams {
+function withLocationHint<E extends App.Env>(
+  env: E,
+  locationHint: DurableObjectLocationHint | undefined,
+): E {
+  if (!locationHint) return env
+  const sessions = new Proxy(env.SESSIONS, {
+    get(target, prop) {
+      if (prop === 'get') {
+        return (id: DurableObjectId, getOptions?: DurableObjectNamespaceGetDurableObjectOptions) =>
+          target.get(id, getOptions?.locationHint ? getOptions : { ...getOptions, locationHint })
+      }
+      if (prop === 'getByName') {
+        return (name: string, getOptions?: DurableObjectNamespaceGetDurableObjectOptions) =>
+          target.getByName(
+            name,
+            getOptions?.locationHint ? getOptions : { ...getOptions, locationHint },
+          )
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  return Object.create(env, {
+    SESSIONS: {
+      configurable: true,
+      enumerable: true,
+      value: sessions,
+      writable: true,
+    },
+  }) as E
+}
+
+function params(
+  env: App.Env,
+  call: Objects.Call,
+  locationHint: DurableObjectLocationHint | undefined,
+): AppRunner.SessionParams {
   const stub = env.SESSIONS.get(
     env.SESSIONS.idFromString(call.object),
-    {},
+    locationHint ? { locationHint } : {},
   ) as unknown as AppRunner.AgentSessionStub
   return {
     account: call.account,
@@ -74,7 +188,9 @@ function params(env: App.Env, call: Objects.Call): AppRunner.SessionParams {
 
 export declare namespace create {
   type Limits = App.create.Limits
-  type Options<E extends App.Env> = App.create.Options<E>
+  type Options<E extends App.Env> = App.create.Options<E> & {
+    locationHint?: DurableObjectLocationHint | undefined
+  }
   type ReturnType<E extends App.Env> = App.create.ReturnType<E> & {
     SessionRunner: new (ctx: ExecutionContext, env: E) => WorkerEntrypoint<E> & Objects.Runner
   }

@@ -236,11 +236,20 @@ type BodyPusher = {
   chunkGet(lo: number, hi: number, pointer: number, length: number): number
   chunkRead(lo: number, hi: number, at: number, pointer: number, length: number): number
   chunkDrop(lo: number, hi: number): void
+  externalMemoryBytes(): number
   clear(): void
 }
 
-function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
-  const chunks = new Map<number, Uint8Array>()
+function createBodyPusher(
+  getMem: () => Uint8Array<ArrayBuffer>,
+  maxChunkBytes?: number,
+): BodyPusher {
+  const pinned = new Map<number, Uint8Array>()
+  const cache = new Map<number, Uint8Array>()
+  let pinnedBytes = 0
+  let cacheBytes = 0
+  let activeSlotsBytes = 0
+  let streamingBytes = 0
   const maxPooledBytes = 64 * 1024
   let pool: Uint8Array | undefined
   const poolCached = new Map<number, { length: number; offset: number }>()
@@ -248,10 +257,11 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
   type Slot = {
     bytes: Uint8Array | undefined
     limit: number
-    flat: Uint8Array | undefined
     offset: number
-    pooled: boolean
+    ownedBytes: number
+    partOwned: number[]
     parts: Uint8Array[]
+    pooled: boolean
     tail: Uint8Array | undefined
     tailLen: number
     total: number
@@ -263,6 +273,32 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
   const streamCoalesceBytes = 64 * 1024
 
   const key = (lo: number, hi: number) => (hi >>> 0) * 4294967296 + (lo >>> 0)
+
+  const evictCacheToFit = (neededBytes: number) => {
+    if (maxChunkBytes === undefined) return
+    while (cache.size > 0 && pinnedBytes + cacheBytes + neededBytes > maxChunkBytes) {
+      const oldest = cache.entries().next()
+      if (oldest.done) break
+      const [oldestKey, oldestBytes] = oldest.value
+      cache.delete(oldestKey)
+      cacheBytes -= oldestBytes.byteLength
+    }
+  }
+
+  const touchCache = (k: number): Uint8Array | undefined => {
+    const entry = cache.get(k)
+    if (!entry) return undefined
+    cache.delete(k)
+    cache.set(k, entry)
+    return entry
+  }
+
+  const dropSlot = (slot: number) => {
+    const existing = pushed.get(slot)
+    if (!existing) return
+    activeSlotsBytes -= existing.ownedBytes
+    pushed.delete(slot)
+  }
 
   const invalidatePoolFrom = (offset: number) => {
     if (offset >= prefixEnd) return
@@ -286,8 +322,14 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
   }
 
   const flushTail = (slot: Slot) => {
-    if (slot.tail && slot.tailLen > 0) {
-      slot.parts.push(slot.tail.subarray(0, slot.tailLen))
+    if (slot.tail) {
+      if (slot.tailLen > 0) {
+        slot.parts.push(slot.tail.subarray(0, slot.tailLen))
+        slot.partOwned.push(slot.tail.byteLength)
+      } else {
+        slot.ownedBytes -= slot.tail.byteLength
+        activeSlotsBytes -= slot.tail.byteLength
+      }
       slot.tail = undefined
       slot.tailLen = 0
     }
@@ -297,7 +339,11 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
     if (!slot.pooled) return
     slot.pooled = false
     if (slot.bytes && slot.offset > 0) {
-      slot.parts.push(slot.bytes.slice(0, slot.offset))
+      const copy = slot.bytes.slice(0, slot.offset)
+      slot.parts.push(copy)
+      slot.partOwned.push(copy.byteLength)
+      slot.ownedBytes += copy.byteLength
+      activeSlotsBytes += copy.byteLength
       slot.total = slot.offset
     }
     slot.bytes = undefined
@@ -307,25 +353,17 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
     prefixEnd = 0
   }
 
-  const spillFlat = (slot: Slot) => {
-    if (!slot.flat) return
-    if (slot.offset > 0) {
-      slot.parts.push(slot.flat.subarray(0, slot.offset))
-      slot.total = slot.offset
-    }
-    slot.flat = undefined
-    slot.offset = 0
-  }
-
   return {
     begin: (slot: number, length: number) => {
+      dropSlot(slot)
       if (pushed.size === 0 && length > 0 && length <= maxPooledBytes) {
         const backing = ensurePool(length)
         pushed.set(slot, {
           bytes: backing,
           limit: length,
-          flat: undefined,
           offset: 0,
+          ownedBytes: 0,
+          partOwned: [],
           parts: [],
           pooled: true,
           tail: undefined,
@@ -342,8 +380,9 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
       pushed.set(slot, {
         bytes: undefined,
         limit: 0,
-        flat: length > maxPooledBytes ? new Uint8Array(length) : undefined,
         offset: 0,
+        ownedBytes: 0,
+        partOwned: [],
         parts: [],
         pooled: false,
         tail: undefined,
@@ -352,7 +391,7 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
       })
     },
     drop: (slot: number) => {
-      pushed.delete(slot)
+      dropSlot(slot)
     },
     push: (slot: number, pointer: number, length: number) => {
       const target = pushed.get(slot)
@@ -379,31 +418,22 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
         }
         spillPooled(target)
       }
-      if (target.flat) {
-        const end = target.offset + length
-        if (end <= target.flat.byteLength) {
-          if (length <= 32) {
-            const dst = target.flat
-            const off = target.offset
-            for (let i = 0; i < length; i++) dst[off + i] = mem[pointer + i]!
-          } else {
-            target.flat.set(mem.subarray(pointer, pointer + length), target.offset)
-          }
-          target.offset = end
-          return
-        }
-        spillFlat(target)
-      }
       target.total += length
       if (length >= tailBlockBytes) {
         flushTail(target)
-        target.parts.push(mem.subarray(pointer, pointer + length).slice())
+        const copy = mem.subarray(pointer, pointer + length).slice()
+        target.parts.push(copy)
+        target.partOwned.push(copy.byteLength)
+        target.ownedBytes += copy.byteLength
+        activeSlotsBytes += copy.byteLength
         return
       }
       if (!target.tail || target.tail.byteLength - target.tailLen < length) {
         flushTail(target)
         target.tail = new Uint8Array(tailBlockBytes)
         target.tailLen = 0
+        target.ownedBytes += tailBlockBytes
+        activeSlotsBytes += tailBlockBytes
       }
       if (length <= 32) {
         const dst = target.tail
@@ -430,11 +460,32 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
         }
         spillPooled(target)
       }
-      if (target.flat) spillFlat(target)
       flushTail(target)
+      const k = key(lo, hi)
       const copy = mem.subarray(pointer, pointer + length).slice()
-      chunks.set(key(lo, hi), copy)
+      if (!pinned.has(k)) {
+        const prev = cache.get(k)
+        if (prev) {
+          cache.delete(k)
+          cacheBytes -= prev.byteLength
+        }
+        evictCacheToFit(copy.byteLength)
+        if (
+          maxChunkBytes === undefined ||
+          pinnedBytes + cacheBytes + copy.byteLength <= maxChunkBytes
+        ) {
+          cache.set(k, copy)
+          cacheBytes += copy.byteLength
+          target.parts.push(copy)
+          target.partOwned.push(0)
+          target.total += length
+          return
+        }
+      }
       target.parts.push(copy)
+      target.partOwned.push(copy.byteLength)
+      target.ownedBytes += copy.byteLength
+      activeSlotsBytes += copy.byteLength
       target.total += length
     },
     pushCached: (slot: number, lo: number, hi: number) => {
@@ -452,28 +503,25 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
         }
         return 0
       }
-      const chunk = chunks.get(key(lo, hi))
+      const k = key(lo, hi)
+      const chunk = pinned.get(k) ?? touchCache(k)
       if (!chunk) return 0
-      if (target.flat) spillFlat(target)
       flushTail(target)
       target.parts.push(chunk)
+      target.partOwned.push(0)
       target.total += chunk.byteLength
       return chunk.byteLength
     },
     take: (slot: number) => {
       const target = pushed.get(slot)
-      pushed.delete(slot)
       if (!target) return new Uint8Array(0)
+      flushTail(target)
+      activeSlotsBytes -= target.ownedBytes
+      pushed.delete(slot)
       if (target.pooled && target.bytes) {
         return target.bytes.slice(0, target.offset)
       }
-      if (target.flat) {
-        return target.offset === target.flat.byteLength
-          ? target.flat
-          : target.flat.subarray(0, target.offset)
-      }
       if (target.total === 0) return new Uint8Array(0)
-      flushTail(target)
       if (target.parts.length === 1) return target.parts[0]!
       if (target.total <= streamThresholdBytes) {
         const merged = new Uint8Array(target.total)
@@ -485,17 +533,42 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
         return merged
       }
       const parts = target.parts
+      const partOwned = target.partOwned
+      let remainingOwned = target.ownedBytes
+      streamingBytes += remainingOwned
       let index = 0
+      const releaseRemaining = () => {
+        if (remainingOwned > 0) {
+          streamingBytes -= remainingOwned
+          remainingOwned = 0
+        }
+        while (index < parts.length) {
+          parts[index] = emptyBytes
+          partOwned[index] = 0
+          index++
+        }
+      }
+      const consume = (i: number): Uint8Array => {
+        const part = parts[i]!
+        const owned = partOwned[i]!
+        parts[i] = emptyBytes
+        partOwned[i] = 0
+        if (owned > 0) {
+          remainingOwned -= owned
+          streamingBytes -= owned
+        }
+        return part
+      }
       return new ReadableStream<Uint8Array>({
         pull(controller) {
           if (index >= parts.length) {
+            releaseRemaining()
             controller.close()
             return
           }
           const first = parts[index]!
           if (first.byteLength >= streamCoalesceBytes || index + 1 >= parts.length) {
-            index++
-            controller.enqueue(first)
+            controller.enqueue(consume(index++))
             return
           }
           let end = index
@@ -509,42 +582,59 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
             if (size >= streamBlockBytes) break
           }
           if (end - index === 1) {
-            index++
-            controller.enqueue(first)
+            controller.enqueue(consume(index++))
             return
           }
           const merged = new Uint8Array(size)
           let offset = 0
           while (index < end) {
-            const part = parts[index++]!
+            const part = consume(index++)
             merged.set(part, offset)
             offset += part.byteLength
           }
           controller.enqueue(merged)
         },
+        cancel() {
+          releaseRemaining()
+        },
       })
     },
     chunkPut: (lo: number, hi: number, pointer: number, length: number) => {
-      chunks.set(
-        key(lo, hi),
-        getMem()
-          .subarray(pointer, pointer + length)
-          .slice(),
-      )
+      const k = key(lo, hi)
+      const prevPinned = pinned.get(k)
+      const prevCache = cache.get(k)
+      const prevBytes = prevPinned ? prevPinned.byteLength : 0
+      if (prevCache) {
+        cache.delete(k)
+        cacheBytes -= prevCache.byteLength
+      }
+      const delta = length - prevBytes
+      if (delta > 0) evictCacheToFit(delta)
+      if (maxChunkBytes !== undefined && pinnedBytes + delta > maxChunkBytes) {
+        return 0
+      }
+      const copy = getMem()
+        .subarray(pointer, pointer + length)
+        .slice()
+      pinned.set(k, copy)
+      pinnedBytes += delta
       return 1
     },
     chunkLength: (lo: number, hi: number) => {
-      const chunk = chunks.get(key(lo, hi))
+      const k = key(lo, hi)
+      const chunk = pinned.get(k) ?? touchCache(k)
       return chunk ? chunk.byteLength : -1
     },
     chunkGet: (lo: number, hi: number, pointer: number, length: number) => {
-      const chunk = chunks.get(key(lo, hi))
+      const k = key(lo, hi)
+      const chunk = pinned.get(k) ?? touchCache(k)
       if (!chunk || chunk.byteLength !== length) return 0
       getMem().set(chunk, pointer)
       return chunk.byteLength
     },
     chunkRead: (lo: number, hi: number, at: number, pointer: number, length: number) => {
-      const chunk = chunks.get(key(lo, hi))
+      const k = key(lo, hi)
+      const chunk = pinned.get(k) ?? touchCache(k)
       if (!chunk || at + length > chunk.byteLength) return 0
       getMem().set(
         at === 0 && length === chunk.byteLength ? chunk : chunk.subarray(at, at + length),
@@ -553,11 +643,28 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
       return 1
     },
     chunkDrop: (lo: number, hi: number) => {
-      chunks.delete(key(lo, hi))
+      const k = key(lo, hi)
+      const p = pinned.get(k)
+      if (p) {
+        pinned.delete(k)
+        pinnedBytes -= p.byteLength
+      }
+      const c = cache.get(k)
+      if (c) {
+        cache.delete(k)
+        cacheBytes -= c.byteLength
+      }
     },
+    externalMemoryBytes: () =>
+      pinnedBytes + cacheBytes + activeSlotsBytes + streamingBytes + (pool ? pool.byteLength : 0),
     clear: () => {
-      chunks.clear()
+      pinned.clear()
+      cache.clear()
       pushed.clear()
+      pinnedBytes = 0
+      cacheBytes = 0
+      activeSlotsBytes = 0
+      streamingBytes = 0
       pool = undefined
       poolCached.clear()
       prefixEnd = 0
@@ -784,7 +891,8 @@ function engineHostImports(
 export async function localEngine(
   module: WebAssembly.Module,
   host: Contracts.EngineHost,
-): Promise<Contracts.Engine> {
+  options?: { maxChunkBytes?: number | undefined },
+): Promise<Contracts.Engine & { readonly externalMemoryBytes: number }> {
   type Exports = {
     memory: WebAssembly.Memory
     allocate(length: number): number
@@ -812,7 +920,7 @@ export async function localEngine(
     if (cachedMem.buffer !== buffer) cachedMem = new Uint8Array(buffer)
     return cachedMem
   }
-  const pusher = createBodyPusher(mem)
+  const pusher = createBodyPusher(mem, options?.maxChunkBytes)
   const imports = engineHostImports(
     mem,
     () => pusher,
@@ -928,6 +1036,9 @@ export async function localEngine(
       sql = undefined
       reply = new Uint8Array(0)
       pusher.clear()
+    },
+    get externalMemoryBytes() {
+      return pusher.externalMemoryBytes()
     },
     get memoryBytes() {
       return wasm.memory.buffer.byteLength
@@ -2149,18 +2260,13 @@ async function create(
           const speculative = state.speculative
           state.speculative = undefined
           try {
-            const sent =
-              speculative === undefined
-                ? body
-                : body instanceof Uint8Array
-                  ? body
-                  : await internal.collect(body, request.length)
             const adopted =
               speculative === undefined
-                ? undefined
-                : await internal.adopt(speculative, request, sent as Uint8Array, controller.signal)
+                ? { body }
+                : await internal.adopt(speculative, request, body, controller.signal)
+            const sent = adopted.body
             response =
-              adopted ??
+              adopted.response ??
               (await state.options.dispatch(
                 {
                   provider: request.provider,
@@ -2281,6 +2387,7 @@ async function create(
             internal.closeUpload(request.upload, error)
             throw error
           }
+          await upload.writer.ready
           await upload.writer.write(chunk.slice())
           return null
         }
@@ -3006,7 +3113,23 @@ async function create(
 
     openUpload(id: number, length: number): ReadableStream<Uint8Array> {
       if (state.uploads.has(id)) throw new Error('request body ' + id + ' is already open')
-      const stream = new TransformStream<Uint8Array, Uint8Array>()
+      const highWaterMark = 64 * 1024
+      const FixedLength = (
+        globalThis as {
+          FixedLengthStream?: new (
+            expectedLength: number,
+            queuingStrategy?: { highWaterMark?: number },
+          ) => TransformStream<Uint8Array, Uint8Array>
+        }
+      ).FixedLengthStream
+      const stream =
+        typeof FixedLength === 'function' && Number.isSafeInteger(length) && length >= 0
+          ? new FixedLength(length, { highWaterMark })
+          : new TransformStream<Uint8Array, Uint8Array>(
+              undefined,
+              new ByteLengthQueuingStrategy({ highWaterMark }),
+              new ByteLengthQueuingStrategy({ highWaterMark }),
+            )
       state.uploads.set(id, { length, writer: stream.writable.getWriter(), written: 0 })
       return stream.readable
     },
@@ -3131,8 +3254,6 @@ async function create(
         headers: rendered.headersJson,
         response,
       }
-      // Kick off main WASM module resolution while yielding a single event-loop turn so the
-      // speculative request hits the wire before instantiate/init runs synchronously.
       void WasmModule.resolve(module).catch(() => undefined)
       for (let turn = 0; turn < 4; turn++) await new Promise((resolve) => setTimeout(resolve, 0))
     },
@@ -3142,48 +3263,111 @@ async function create(
       request: {
         endpoint: string
         headers: [string, string][]
+        length: number
         method?: string
         provider?: string | null
       },
-      body: Uint8Array,
+      body: Uint8Array | ReadableStream<Uint8Array>,
       signal: AbortSignal,
-    ): Promise<Response | undefined> {
-      const same =
+    ): Promise<{ body: Uint8Array | ReadableStream<Uint8Array>; response?: Response }> {
+      const expected = speculative.body
+      const declaredLength = body instanceof Uint8Array ? body.byteLength : request.length
+      const metaSame =
         request.provider === 'claude' &&
         (request.method ?? 'POST') === 'POST' &&
         request.endpoint === speculative.endpoint &&
-        headersEqual(request.headers, speculative.headerPairs) &&
-        bytesEqual(body, speculative.body)
-      if (!same) {
+        declaredLength === expected.byteLength &&
+        headersEqual(request.headers, speculative.headerPairs)
+      if (!metaSame) {
         speculative.controller.abort()
         state.counters.resumes_missed++
-        return undefined
+        return { body }
       }
-      signal.addEventListener('abort', () => speculative.controller.abort(), { once: true })
-      state.counters.resumes_adopted++
-      return await speculative.response
-    },
-
-    async collect(stream: ReadableStream<Uint8Array>, length: number): Promise<Uint8Array> {
-      const out = new Uint8Array(length)
+      if (body instanceof Uint8Array) {
+        if (!bytesEqual(body, expected)) {
+          speculative.controller.abort()
+          state.counters.resumes_missed++
+          return { body }
+        }
+        signal.addEventListener('abort', () => speculative.controller.abort(), { once: true })
+        state.counters.resumes_adopted++
+        return { body, response: await speculative.response }
+      }
+      const reader = body.getReader()
       let offset = 0
-      for await (const chunk of stream) {
-        out.set(chunk, offset)
-        offset += chunk.byteLength
+      try {
+        for (;;) {
+          const next = await reader.read()
+          if (next.done) {
+            if (offset !== expected.byteLength) {
+              speculative.controller.abort()
+              state.counters.resumes_missed++
+              throw new Error(`request body ended at ${offset} of ${request.length} bytes`)
+            }
+            signal.addEventListener('abort', () => speculative.controller.abort(), { once: true })
+            state.counters.resumes_adopted++
+            return { body, response: await speculative.response }
+          }
+          const chunk = next.value
+          if (
+            offset + chunk.byteLength > expected.byteLength ||
+            !bytesEqualAt(expected, offset, chunk, 0, chunk.byteLength)
+          ) {
+            speculative.controller.abort()
+            state.counters.resumes_missed++
+            let prefix: Uint8Array | undefined =
+              offset > 0 ? expected.subarray(0, offset) : undefined
+            let pending: Uint8Array | undefined = chunk
+            const replayed = new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                if (prefix) {
+                  controller.enqueue(prefix)
+                  prefix = undefined
+                  return
+                }
+                if (pending) {
+                  controller.enqueue(pending)
+                  pending = undefined
+                  return
+                }
+                const rest = await reader.read()
+                if (rest.done) controller.close()
+                else controller.enqueue(rest.value)
+              },
+              cancel(reason) {
+                prefix = undefined
+                pending = undefined
+                return reader.cancel(reason)
+              },
+            })
+            return { body: replayed }
+          }
+          offset += chunk.byteLength
+        }
+      } catch (error) {
+        speculative.controller.abort()
+        throw error
       }
-      if (offset !== length) throw new Error(`request body ended at ${offset} of ${length} bytes`)
-      return out
     },
 
     async instantiate(): Promise<void> {
       const started = performance.now()
       const compiled = await WasmModule.resolve(module)
-      state.engine = await (hostOptions.engine ?? localEngine)(compiled, internal.engineHost())
+      const maxChunkBytes =
+        hostOptions.memory_budget !== undefined && hostOptions.memory_budget > 0
+          ? Math.floor(hostOptions.memory_budget / 4)
+          : undefined
+      state.engine = hostOptions.engine
+        ? await hostOptions.engine(compiled, internal.engineHost())
+        : await localEngine(compiled, internal.engineHost(), { maxChunkBytes })
       state.timings.record('wasm.instantiate', performance.now() - started)
     },
 
     async recycleIfGrown(threshold = recycleBytes): Promise<void> {
       const limit = Math.max(threshold, state.recycleFloor)
+      const externalBytes =
+        (state.engine as { readonly externalMemoryBytes?: number } | undefined)
+          ?.externalMemoryBytes ?? 0
       if (
         threshold <= 0 ||
         state.recycling ||
@@ -3191,7 +3375,7 @@ async function create(
         !state.opened ||
         state.lastInit === undefined ||
         !state.engine ||
-        state.engine.memoryBytes <= limit ||
+        state.engine.memoryBytes + externalBytes <= limit ||
         state.sockets.size > 0 ||
         state.commands.size > 0 ||
         state.attached.size > 0 ||
@@ -3729,6 +3913,11 @@ async function create(
 
     get memoryBytes(): number {
       return state.engine?.memoryBytes ?? state.resumeEngine?.memoryBytes ?? 0
+    },
+
+    get externalMemoryBytes(): number {
+      const engine = state.engine as { readonly externalMemoryBytes?: number } | undefined
+      return (engine?.externalMemoryBytes ?? 0) + (state.speculative?.body.byteLength ?? 0)
     },
 
     get connected(): boolean {
@@ -4709,7 +4898,13 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
     }
     const pusher = createBodyPusher(mem)
     const objectId = String(nextId++)
-    return {
+    const engine: Contracts.Engine & { readonly externalMemoryBytes: number } = {
+      close() {
+        pusher.clear()
+      },
+      get externalMemoryBytes() {
+        return pusher.externalMemoryBytes()
+      },
       get memoryBytes() {
         return wasm.memory.buffer.byteLength
       },
@@ -4748,5 +4943,6 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
         }
       },
     }
+    return engine
   }
 }

@@ -29,6 +29,8 @@ import {
   recoveryDelayMs,
   remoteMaxFrameBytes,
   remoteTimeoutMs,
+  waitUntilHardCapMs,
+  waitUntilSliceMs,
 } from './internal/SessionOptions.ts'
 import type * as Plans from './Plans.ts'
 import * as Relay from './Relay.ts'
@@ -78,6 +80,16 @@ export type SessionAuthority = {
   executor_id?: string
   session_id: string
   session_name?: string
+}
+
+export type TurnComplete = {
+  account: string
+  name: string
+  report: Contracts.TurnReport
+  request_id: string
+  scope: string
+  session_id: string
+  status: Contracts.TurnReport['status']
 }
 
 export type SelfTicket = {
@@ -507,10 +519,14 @@ export function compose<E extends Env>(
     options.maxHandDeadlineExtendMs ?? maxHandDeadlineExtendMs
   const effectiveRecoveryDelayMs = options.recoveryDelayMs ?? recoveryDelayMs
   const effectiveRemoteTimeoutMs = options.remoteTimeoutMs ?? remoteTimeoutMs
-  const recoverSliceMs = options.recoverSliceMs ?? 25 * 60_000
+  const recoverSliceMs = options.recoverSliceMs ?? options.backgroundSliceMs ?? waitUntilSliceMs
   const recoverHardCapMs =
     options.recoverHardCapMs ??
-    Math.max(recoverSliceMs + Math.min(2 * 60_000, recoverSliceMs), recoverSliceMs + 50)
+    (options.recoverSliceMs !== undefined
+      ? Math.max(recoverSliceMs + 50, Math.min(recoverSliceMs + 60_000, recoverSliceMs * 2))
+      : options.backgroundSliceMs !== undefined
+        ? Math.max(recoverSliceMs + 50, recoverSliceMs * 4)
+        : waitUntilHardCapMs)
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
   const runner = makeRunner({
     session: async (env, target) =>
@@ -802,7 +818,7 @@ export function compose<E extends Env>(
           if (!this.deleted) await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
           state = 'busy'
         } finally {
-          if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
+          if (state === 'failed') await runner.evict(authority.account_id, authority.session_name)
         }
         return
       }
@@ -813,91 +829,57 @@ export function compose<E extends Env>(
       }
       const safetyAlarmAt = Date.now() + effectiveRecoveryDelayMs
       await this.writeAlarm(safetyAlarmAt)
-      const controller = new AbortController()
-      const hardCap = setTimeout(() => controller.abort(), recoverHardCapMs)
       this.recovering = true
       let completed = false
-      let aborted = false
+      let admitted = false
       let failed = false
       let capacity = false
       let busyActive = false
       try {
-        const response = await this.dispatchSelf(
-          'recover',
-          {
-            action: 'recover',
-            alarm_at: safetyAlarmAt,
-            call: {
-              account: authority.account_id,
-              descriptor,
-              name: authority.session_name,
-              object: this.ctx.id.toString(),
-              scope: ownerScope,
-            },
+        const response = await this.dispatchSelf('recover', {
+          action: 'recover',
+          alarm_at: safetyAlarmAt,
+          call: {
+            account: authority.account_id,
+            descriptor,
+            name: authority.session_name,
+            object: this.ctx.id.toString(),
+            scope: ownerScope,
           },
-          controller.signal,
-        )
+        })
         const status = response.status
         if (status < 200 || status >= 300) {
           await response.body?.cancel().catch(() => undefined)
           if (status === 503) capacity = true
           failed = true
-        } else if (response.body) {
-          let tail = ''
-          const reader = response.body.getReader()
-          const onHardCap = () => {
-            void reader.cancel(new Error('recover hard cap')).catch(() => undefined)
-          }
-          if (controller.signal.aborted) onHardCap()
-          else controller.signal.addEventListener('abort', onHardCap, { once: true })
-          const decoder = new TextDecoder()
-          try {
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              if (value && value.byteLength > 0) {
-                tail = (tail + decoder.decode(value, { stream: true })).slice(-1024)
-              }
-            }
-            tail = (tail + decoder.decode()).slice(-1024)
-          } finally {
-            controller.signal.removeEventListener('abort', onHardCap)
-            reader.releaseLock()
-          }
-          if (controller.signal.aborted) aborted = true
-          else {
-            completed = tail.includes('"dispatched":true')
-            busyActive = tail.includes('"busy_active":true')
-          }
         } else {
           const text = await response.text()
-          completed = text.includes('"dispatched":true')
+          admitted = status === 202
+          completed = admitted || text.includes('"dispatched":true')
           busyActive = text.includes('"busy_active":true')
         }
       } catch {
-        if (controller.signal.aborted) {
-          aborted = true
-        } else {
-          failed = true
-        }
+        failed = true
       } finally {
         this.recovering = false
-        clearTimeout(hardCap)
       }
       if (this.deleted) return
       if (capacity || busyActive) restoreFailures()
-      if (aborted || failed || !completed) {
+      if (admitted && completed && !failed) {
+        this.touchLeaseActive(
+          this.leaseEpoch || Lease.current(this.metadata),
+          this.metadata.get('active_request_id') ?? this.lastActiveRequestId ?? undefined,
+        )
+      }
+      if (failed || !completed) {
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
         this.leaseRequestId = null
-        const delay = aborted
-          ? 250
-          : capacity
-            ? Math.min(effectiveRecoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500))
-            : effectiveRecoveryDelayMs
+        const delay = capacity
+          ? Math.min(effectiveRecoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500))
+          : effectiveRecoveryDelayMs
         const now = Date.now()
         if (
-          aborted ||
           capacity ||
           typeof this.alarmAt !== 'number' ||
           this.alarmAt <= now ||
@@ -949,20 +931,23 @@ export function compose<E extends Env>(
           }
         } catch {}
       }
+      const failedReports: Contracts.TurnReport[] = []
+      const sessionId = this.sessionId(ownerScope)
       this.ctx.storage.transactionSync(() => {
         this.ensureTable('turn_reports')
         for (const requestId of ids) {
-          const report = JSON.stringify({
+          const entry: Contracts.TurnReport = {
             error: { code: 'crash_loop', message },
             ok: false,
             request_id: requestId,
             status: 'failed',
-          })
+          }
+          failedReports.push(entry)
           this.ctx.storage.sql.exec(
             'INSERT INTO turn_reports (scope, request_id, report) VALUES (?, ?, ?) ON CONFLICT(scope, request_id) DO UPDATE SET report = excluded.report',
             ownerScope,
             requestId,
-            report,
+            JSON.stringify(entry),
           )
         }
         if (this.tables.has('pending_turns'))
@@ -971,6 +956,34 @@ export function compose<E extends Env>(
         this.metadata.delete('recovery_handoff')
         this.metadata.delete('active_request_id')
       })
+      if (options.onTurnComplete && failedReports.length > 0) {
+        const rawAuthority = this.metadata.get('authority')
+        let sessionName = ''
+        if (rawAuthority) {
+          try {
+            const parsed = JSON.parse(rawAuthority) as { session_name?: unknown }
+            if (typeof parsed.session_name === 'string') sessionName = parsed.session_name
+          } catch {}
+        }
+        for (const report of failedReports) {
+          try {
+            await Promise.resolve(
+              options.onTurnComplete(
+                {
+                  account,
+                  name: sessionName,
+                  report,
+                  request_id: report.request_id,
+                  scope: ownerScope,
+                  session_id: sessionId,
+                  status: report.status,
+                },
+                this.env,
+              ),
+            )
+          } catch {}
+        }
+      }
       if (childInfo?.parent && childInfo.spec?.session_id && childRequestId && this.env.SESSIONS) {
         try {
           let parentAccount = account
@@ -1999,17 +2012,23 @@ export function compose<E extends Env>(
               }
             }
           }
-          if (request.clear_cancelled !== undefined && this.tables.has('cancelled_turns')) {
-            this.ctx.storage.sql.exec(
-              'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
-              ownerScope,
-              request.clear_cancelled,
-            )
+          if (request.clear_cancelled !== undefined) {
+            this.cancelled.delete(request.clear_cancelled)
+            if (this.tables.has('cancelled_turns')) {
+              this.ctx.storage.sql.exec(
+                'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
+                ownerScope,
+                request.clear_cancelled,
+              )
+            }
           }
           if (!this.deleted) {
-            if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
-            else if (request.alarm_ms !== undefined)
-              void this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+            if (request.alarm_ms === null) {
+              if (!this.hasRows('pending_turns'))
+                await this.releaseAlarm().catch(() => undefined)
+            } else if (request.alarm_ms !== undefined) {
+              await this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+            }
           }
         }
         return {
@@ -3531,21 +3550,14 @@ export function compose<E extends Env>(
           )
         }
         const sliceAbort = new AbortController()
-        let streamDone = false
+        let workDone = false
         const abortSlice = (reason: string) => {
-          if (streamDone || sliceAbort.signal.aborted) return
+          if (workDone || sliceAbort.signal.aborted) return
           sliceAbort.abort(new Error(reason))
         }
-        const onRequestAbort = () => abortSlice('recover request aborted')
-        if (request.signal.aborted) onRequestAbort()
-        else request.signal.addEventListener('abort', onRequestAbort, { once: true })
-        const workerHardCapMs = Math.max(
-          recoverSliceMs + 50,
-          Math.min(recoverSliceMs + 60_000, recoverSliceMs * 2),
-        )
         const workerHardCap = setTimeout(
           () => abortSlice('recover worker hard cap'),
-          workerHardCapMs,
+          recoverHardCapMs,
         )
         const work = async (): Promise<'busy' | 'done' | 'failed'> => {
           let state: 'busy' | 'done' | 'failed' = 'done'
@@ -3563,7 +3575,11 @@ export function compose<E extends Env>(
             if (sliceAbort.signal.aborted) {
               await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
               state = 'busy'
-            } else if (state === 'busy' || state === 'failed') {
+            } else if (state === 'busy') {
+              await stub
+                .armRecoveryAlarm({ delay_ms: effectiveRecoveryDelayMs, handoff: true })
+                .catch(() => undefined)
+            } else if (state === 'failed') {
               await stub
                 .armRecoveryAlarm({ delay_ms: effectiveRecoveryDelayMs })
                 .catch(() => undefined)
@@ -3572,70 +3588,33 @@ export function compose<E extends Env>(
                 .clearRecoveryAlarm({ expected_alarm_at: claimed.alarm_at })
                 .catch(() => undefined)
             }
+          } catch {
+            state = 'failed'
+            await stub
+              .armRecoveryAlarm({ delay_ms: effectiveRecoveryDelayMs })
+              .catch(() => undefined)
           } finally {
+            workDone = true
+            clearTimeout(workerHardCap)
             admitted.reservation?.release()
-            if (state !== 'busy' || sliceAbort.signal.aborted)
+            if (state === 'failed' || sliceAbort.signal.aborted)
               await runner.evict(claimed.call.account, claimed.call.name)
           }
           return state
         }
-        // Keep the Worker request open as an SSE stream for the full recovery slice so Cloudflare
-        // Workers never applies the 30-second post-response ctx.waitUntil wall-clock limit.
-        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
-          cancel() {
-            abortSlice('recover stream cancelled')
+        if (ctx) {
+          ctx.waitUntil(work())
+          return json({ admitted: true, dispatched: true }, 202)
+        }
+        const state = await work()
+        return json(
+          {
+            ...(state === 'busy' && !sliceAbort.signal.aborted ? { busy_active: true } : {}),
+            dispatched: true,
+            state,
           },
-        })
-        const writer = writable.getWriter()
-        void writer.closed.catch(() => abortSlice('recover stream closed'))
-        const keepaliveMs = Math.max(1_000, Math.min(effectiveRecoveryDelayMs, 5_000))
-        const streamWork = (async () => {
-          const writeChunk = async (chunk: string) => {
-            try {
-              await writer.write(encoder.encode(chunk))
-            } catch {
-              abortSlice('recover stream write failed')
-            }
-          }
-          await writeChunk(': start\n\n')
-          const keepalive = setInterval(() => {
-            if (!streamDone) void writeChunk(': keepalive\n\n')
-          }, keepaliveMs)
-          if (typeof (keepalive as unknown as { unref?: () => void }).unref === 'function') {
-            ;(keepalive as unknown as { unref: () => void }).unref()
-          }
-          try {
-            const state = await work()
-            await writeChunk(
-              'data: ' +
-                JSON.stringify({
-                  ...(state === 'busy' ? { busy_active: true } : {}),
-                  dispatched: true,
-                  state,
-                }) +
-                '\n\n',
-            )
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error)
-            await writeChunk(
-              'data: ' + JSON.stringify({ dispatched: false, error: message }) + '\n\n',
-            )
-          } finally {
-            streamDone = true
-            clearInterval(keepalive)
-            clearTimeout(workerHardCap)
-            request.signal.removeEventListener('abort', onRequestAbort)
-            await writer.close().catch(() => undefined)
-          }
-        })()
-        ctx?.waitUntil(streamWork)
-        return new Response(readable, {
-          headers: {
-            'cache-control': 'no-cache',
-            'content-type': 'text/event-stream; charset=utf-8',
-          },
-          status: 200,
-        })
+          200,
+        )
       }
       if (claimed.action === 'turn') {
         return runner.handleTurn(
@@ -3924,6 +3903,7 @@ export declare namespace create {
         | ((authority: SessionAuthority, env: E) => Contracts.McpServer[])
       store?(env: E): Contracts.McpStore | undefined
     }
+    onTurnComplete?(event: TurnComplete, env: E): void | Promise<void>
     payers?: readonly Contracts.Payer[]
     plans?: Plans.Options<E>
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
