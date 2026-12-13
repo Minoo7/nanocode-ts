@@ -11,6 +11,7 @@
   "include": ["src/**/*.ts", "src/**/*.tsx"],
   "exclude": [
     "src/cloudflare/App.ts",
+    "src/cloudflare/Claude.ts",
     "src/cloudflare/Forward.ts",
     "src/cloudflare/Front.ts",
     "src/cloudflare/Gates.ts",

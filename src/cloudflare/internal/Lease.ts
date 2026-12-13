@@ -365,35 +365,82 @@ const snapshotPageRows = 16
 
 export const readAheadMaxBytes = 4 * 1024 * 1024
 
+function cellByteSize(cell: Contracts.SqlValue): number {
+  if (cell instanceof ArrayBuffer) return cell.byteLength
+  if (ArrayBuffer.isView(cell)) return cell.byteLength
+  if (typeof cell === 'string') return cell.length * 2
+  return 8
+}
+
+function rowByteSize(row: readonly Contracts.SqlValue[]): number {
+  let total = 0
+  for (const cell of row) total += cellByteSize(cell)
+  return total
+}
+
 function rowsByteSize(rows: readonly (readonly (readonly Contracts.SqlValue[])[])[]): number {
   let total = 0
-  for (const result of rows)
-    for (const row of result)
-      for (const cell of row) {
-        if (cell instanceof ArrayBuffer) total += cell.byteLength
-        else if (ArrayBuffer.isView(cell)) total += cell.byteLength
-        else if (typeof cell === 'string') total += cell.length * 2
-        else total += 8
-      }
+  for (const result of rows) for (const row of result) total += rowByteSize(row)
   return total
+}
+
+function execStatement(storage: Sql.Storage, statement: Contracts.Statement): Sql.Cursor {
+  const n = statement.length
+  if (n === 1) return storage.sql.exec(statement[0])
+  if (n === 2) return storage.sql.exec(statement[0], statement[1]!)
+  if (n === 3) return storage.sql.exec(statement[0], statement[1]!, statement[2]!)
+  if (n === 4) return storage.sql.exec(statement[0], statement[1]!, statement[2]!, statement[3]!)
+  if (n === 5)
+    return storage.sql.exec(
+      statement[0],
+      statement[1]!,
+      statement[2]!,
+      statement[3]!,
+      statement[4]!,
+    )
+  if (n === 6)
+    return storage.sql.exec(
+      statement[0],
+      statement[1]!,
+      statement[2]!,
+      statement[3]!,
+      statement[4]!,
+      statement[5]!,
+    )
+  return storage.sql.exec(statement[0], ...(statement.slice(1) as Contracts.SqlValue[]))
+}
+
+function streamStatements(
+  storage: Sql.Storage,
+  statements: readonly Contracts.Statement[],
+  maxBytes: number,
+): { bytes: number; rows: Contracts.SqlValue[][][] } | undefined {
+  const out: Contracts.SqlValue[][][] = []
+  let total = 0
+  for (const statement of statements) {
+    const cursor = execStatement(storage, statement)
+    const rows: Contracts.SqlValue[][] = []
+    for (const row of cursor.raw()) {
+      total += rowByteSize(row)
+      if (total > maxBytes) return undefined
+      rows.push(row)
+    }
+    out.push(rows)
+  }
+  return { bytes: total, rows: out }
 }
 
 function latin1(text: string): ArrayBuffer {
   return Uint8Array.from(text, (char) => char.charCodeAt(0)).buffer
 }
 
-/**
- * Runs the gate log reads of a read-only open in this one call, so they cost no round trip each.
- * A read that fails or exceeds the remaining byte budget is left out (the runtime falls back to
- * sqlRead as before), preventing oversized gate/template blobs from causing Worker/DO OOM during
- * read-ahead RPC serialization.
- */
 export function readAhead(store: transaction.Store, options: readAhead.Options): ReadAhead[] {
   const tables = options.tables
   if (!['mws_gate', 'mws_root', 'mws_template', 'nanocode_formats'].every((t) => tables.has(t)))
     return []
   let remaining = options.maxBytes ?? readAheadMaxBytes
   const found: ReadAhead[] = []
+  const storage = store.storage?.sql ? store.storage : undefined
   const run = (statements: Contracts.Statement[]) => {
     try {
       return store.transaction('log', 'read_ahead', statements, 'read')
@@ -414,12 +461,29 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
     found.push(entry)
     return true
   }
-  const once = (statements: Contracts.Statement[]) => {
+  const pushBounded = (
+    statements: Contracts.Statement[],
+    bytesStatement?: Contracts.Statement,
+  ): Contracts.SqlValue[][][] | undefined => {
+    if (storage) {
+      let streamed: { bytes: number; rows: Contracts.SqlValue[][][] } | undefined
+      try {
+        streamed = streamStatements(storage, statements, remaining)
+      } catch {
+        return undefined
+      }
+      if (!streamed) return undefined
+      remaining -= streamed.bytes
+      found.push({ kind: 'log', rows: streamed.rows, shared: false, statements })
+      return streamed.rows
+    }
+    if (bytesStatement && !withinBudget(bytesStatement)) return undefined
     const rows = run(statements)
-    if (rows) push({ kind: 'log', rows, shared: false, statements })
+    if (!rows || !push({ kind: 'log', rows, shared: false, statements })) return undefined
+    return rows
   }
-  once([[gateSql.format, 'gatelog']])
-  once([[gateSql.records, latin1('\0nanocode-session\0'), latin1('\0nanocode-session\x01')]])
+  pushBounded([[gateSql.format, 'gatelog']])
+  pushBounded([[gateSql.records, latin1('\0nanocode-session\0'), latin1('\0nanocode-session\x01')]])
   const probe: Contracts.Statement[] = [[gateSql.root]]
   let rooted = run(probe)
   if (rooted?.[0]?.[0]?.[0] === '0') {
@@ -437,33 +501,43 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
       [gateSql.head, key, gateSpan, gateTail],
       [gateSql.live, key, gateSpan, latin1(snapshot)],
     ]
-    const opened = withinBudget([gateSql.liveBytes, key, gateSpan, latin1(snapshot)])
-      ? run(open)
-      : undefined
-    if (opened && push({ kind: 'log', rows: opened, shared: false, statements: open })) {
-      if (opened[0]?.length) {
-        const pageArgs = [
-          latin1(snapshot + '\0'),
-          latin1(snapshot + '\x01'),
-          String(snapshotPageRows),
-        ] as const
-        if (withinBudget([gateSql.pageBytes, ...pageArgs])) once([[gateSql.page, ...pageArgs]])
-        const last = opened[1]?.[0]?.[1]
-        const kept = options.snapshot_seq
-        if (
-          typeof last === 'string' &&
-          kept !== undefined &&
-          BigInt(last) > BigInt(kept) &&
-          withinBudget([gateSql.afterBytes, key, gateSpan, kept])
-        )
-          once([
+    const opened = pushBounded(open, [gateSql.liveBytes, key, gateSpan, latin1(snapshot)])
+    if (opened?.[0]?.length) {
+      const pageArgs = [
+        latin1(snapshot + '\0'),
+        latin1(snapshot + '\x01'),
+        String(snapshotPageRows),
+      ] as const
+      pushBounded([[gateSql.page, ...pageArgs]], [gateSql.pageBytes, ...pageArgs])
+      const last = opened[1]?.[0]?.[1]
+      const kept = options.snapshot_seq
+      if (typeof last === 'string' && kept !== undefined && BigInt(last) > BigInt(kept))
+        pushBounded(
+          [
             [gateSql.head, key, gateSpan, gateTail],
             [gateSql.after, key, gateSpan, kept],
-          ])
-      }
+          ],
+          [gateSql.afterBytes, key, gateSpan, kept],
+        )
     }
   }
-  if (withinBudget([gateSql.templatesBytes, readAheadTemplates])) {
+  if (storage) {
+    try {
+      for (const row of execStatement(storage, [gateSql.templates, readAheadTemplates]).raw()) {
+        const digest = row[0] ?? null
+        const body = row[1] ?? null
+        const size = cellByteSize(body)
+        if (size > remaining) break
+        remaining -= size
+        found.push({
+          kind: 'log',
+          rows: [[[body]]],
+          shared: true,
+          statements: [[gateSql.template, digest]],
+        })
+      }
+    } catch {}
+  } else if (withinBudget([gateSql.templatesBytes, readAheadTemplates])) {
     for (const [digest, body] of run([[gateSql.templates, readAheadTemplates]])?.[0] ?? []) {
       if (
         !push({
@@ -539,11 +613,16 @@ export function openReadAhead(
   options?: { maxBytes?: number | undefined },
 ): ReadAhead[] {
   let remaining = options?.maxBytes ?? readAheadMaxBytes
+  const storage = store.storage?.sql ? store.storage : undefined
   let gateTableBytes: number | undefined
   const found: ReadAhead[] = []
   const seen: PackedValue[] = []
   let entries: [Contracts.SqlKind, PackedValue[][]][]
-  try { entries = JSON.parse(packed) as [Contracts.SqlKind, PackedValue[][]][] } catch { return [] }
+  try {
+    entries = JSON.parse(packed) as [Contracts.SqlKind, PackedValue[][]][]
+  } catch {
+    return []
+  }
   for (const [kind, packedStatements] of entries) {
     let statements: Contracts.Statement[]
     try {
@@ -555,6 +634,15 @@ export function openReadAhead(
         return [sql, ...params].map(unpackValue)
       }) as Contracts.Statement[]
     } catch {
+      continue
+    }
+    if (storage) {
+      try {
+        const streamed = streamStatements(storage, statements, remaining)
+        if (!streamed) continue
+        remaining -= streamed.bytes
+        found.push({ kind, rows: streamed.rows, shared: true, statements })
+      } catch {}
       continue
     }
     const readsGateBodies = statements.some(

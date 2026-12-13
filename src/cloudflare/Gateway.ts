@@ -60,35 +60,114 @@ function modelError(
   return json({ type: 'error', error: { type, message } }, status)
 }
 
+export const cloudflareMaxConcurrentFetches = 6
+
+type FetchLimiter = {
+  acquire(signal?: AbortSignal | undefined): Promise<() => void>
+}
+
+function createFetchLimiter(limit: number): FetchLimiter {
+  if (!Number.isSafeInteger(limit) || limit <= 0)
+    throw new RangeError('maxConcurrentFetches must be a positive integer')
+  let active = 0
+  const waiters: Array<() => void> = []
+
+  const release = () => {
+    const next = waiters.shift()
+    if (next) next()
+    else if (active > 0) active--
+  }
+
+  return {
+    acquire(signal?: AbortSignal | undefined): Promise<() => void> {
+      if (signal?.aborted)
+        return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      const grant = (): (() => void) => {
+        let released = false
+        return () => {
+          if (released) return
+          released = true
+          release()
+        }
+      }
+      if (active < limit) {
+        active++
+        return Promise.resolve(grant())
+      }
+      return new Promise<() => void>((resolve, reject) => {
+        const onAbort = () => {
+          const index = waiters.indexOf(wake)
+          if (index >= 0) waiters.splice(index, 1)
+          reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        const wake = () => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(grant())
+        }
+        waiters.push(wake)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    },
+  }
+}
+
 async function firstByte(
+  limiter: FetchLimiter,
   start: (signal: AbortSignal) => Promise<Response>,
   signal: AbortSignal,
   firstByteMs: number,
 ): Promise<
-  | { response: Response; first?: Uint8Array; reader?: ReadableStreamDefaultReader<Uint8Array> }
+  | {
+      done?: boolean
+      first?: Uint8Array
+      reader?: ReadableStreamDefaultReader<Uint8Array>
+      release: () => void
+      response: Response
+    }
   | undefined
 > {
+  const release = await limiter.acquire(signal)
   const controller = new AbortController()
   const abort = () => controller.abort(signal.reason)
   signal.addEventListener('abort', abort, { once: true })
   let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
   const expired = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => {
+      timedOut = true
       controller.abort('first byte timeout')
       resolve(undefined)
     }, firstByteMs)
   })
+  const attempt = (async () => {
+    const response = await start(controller.signal)
+    if (!response.body) return { release, response }
+    const reader = response.body.getReader()
+    const chunk = await reader.read()
+    if (chunk.done) {
+      reader.releaseLock()
+      return { done: true, release, response }
+    }
+    return { first: chunk.value, reader, release, response }
+  })()
   try {
-    return await Promise.race([
-      expired,
-      (async () => {
-        const response = await start(controller.signal)
-        if (!response.body) return { response }
-        const reader = response.body.getReader()
-        const chunk = await reader.read()
-        return chunk.done ? { response, reader } : { response, first: chunk.value, reader }
-      })(),
-    ])
+    const winner = await Promise.race([expired, attempt])
+    if (!winner) {
+      void attempt
+        .then(
+          (settled) =>
+            settled.reader?.cancel().catch(() => undefined) ??
+            settled.response.body?.cancel().catch(() => undefined),
+          () => undefined,
+        )
+        .finally(release)
+      return undefined
+    }
+    if (!winner.reader) release()
+    return winner
+  } catch (error) {
+    if (!timedOut) release()
+    throw error
   } finally {
     if (timer !== undefined) clearTimeout(timer)
     signal.removeEventListener('abort', abort)
@@ -98,8 +177,15 @@ async function firstByte(
 function replay(
   first: Uint8Array | undefined,
   reader: ReadableStreamDefaultReader<Uint8Array>,
+  onDone?: (() => void) | undefined,
 ): ReadableStream<Uint8Array> {
   let pending = first
+  let finished = false
+  const finish = () => {
+    if (finished) return
+    finished = true
+    onDone?.()
+  }
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (pending) {
@@ -107,12 +193,21 @@ function replay(
         pending = undefined
         return
       }
-      const chunk = await reader.read()
-      if (chunk.done) controller.close()
-      else controller.enqueue(chunk.value)
+      try {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          finish()
+          controller.close()
+        } else {
+          controller.enqueue(chunk.value)
+        }
+      } catch (error) {
+        finish()
+        throw error
+      }
     },
     cancel(reason) {
-      return reader.cancel(reason)
+      return reader.cancel(reason).finally(finish)
     },
   })
 }
@@ -143,6 +238,7 @@ async function readJsonBody(
 }
 
 async function image(
+  limiter: FetchLimiter,
   ai: Ai,
   gateway: string,
   query: Record<string, unknown>,
@@ -158,23 +254,51 @@ async function image(
     : undefined
   if (inputs && !inputs.every((item) => typeof item === 'string'))
     return modelError('codex', 400, 'invalid_request_error', 'image edits take inline images only')
-  const run = (await ai.run(
-    `openai/${typeof model === 'string' ? model : 'gpt-image-2'}`,
-    { ...rest, ...(inputs ? { images: inputs } : {}) },
-    { gateway: { id: gateway }, returnRawResponse: true, signal },
-  )) as unknown as Response
-  if (!run.ok)
-    return new Response(run.body, {
+  const releaseRun = await limiter.acquire(signal)
+  let run: Response
+  try {
+    run = (await ai.run(
+      `openai/${typeof model === 'string' ? model : 'gpt-image-2'}`,
+      { ...rest, ...(inputs ? { images: inputs } : {}) },
+      { gateway: { id: gateway }, returnRawResponse: true, signal },
+    )) as unknown as Response
+  } catch (error) {
+    releaseRun()
+    throw error
+  }
+  if (!run.ok) {
+    if (!run.body) {
+      releaseRun()
+      return new Response(null, {
+        status: run.status,
+        headers: { 'content-type': run.headers.get('content-type') ?? 'application/json' },
+      })
+    }
+    return new Response(replay(undefined, run.body.getReader(), releaseRun), {
       status: run.status,
       headers: { 'content-type': run.headers.get('content-type') ?? 'application/json' },
     })
-  const url = ((await run.json()) as { result?: { image?: unknown } }).result?.image
+  }
+  let url: unknown
+  try {
+    url = ((await run.json()) as { result?: { image?: unknown } }).result?.image
+  } finally {
+    releaseRun()
+  }
   if (typeof url !== 'string')
     return modelError('codex', 502, 'api_error', 'image model returned no image')
-  const file = await fetch(url, { signal })
-  if (!file.ok)
-    return modelError('codex', 502, 'api_error', 'image download returned HTTP ' + file.status)
-  const bytes = new Uint8Array(await file.arrayBuffer())
+  const releaseFile = await limiter.acquire(signal)
+  let bytes: Uint8Array
+  try {
+    const file = await fetch(url, { signal })
+    if (!file.ok) {
+      await file.body?.cancel().catch(() => undefined)
+      return modelError('codex', 502, 'api_error', 'image download returned HTTP ' + file.status)
+    }
+    bytes = new Uint8Array(await file.arrayBuffer())
+  } finally {
+    releaseFile()
+  }
   let binary = ''
   for (let at = 0; at < bytes.length; at += 0x8000)
     binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000))
@@ -182,6 +306,7 @@ async function image(
 }
 
 async function model(
+  limiter: FetchLimiter,
   ai: Ai,
   gateway: string,
   serviceTier: string,
@@ -234,7 +359,7 @@ async function model(
         ? { 'content-length': String(bodyBytes) }
         : {}),
     }
-    return relay(provider, firstByteMs, request.signal, bodyBytes, async (signal) =>
+    return relay(limiter, provider, firstByteMs, request.signal, bodyBytes, async (signal) =>
       fetch((await getGatewayUrl(ai, gateway, route.provider)) + route.path, {
         method: 'POST',
         headers: streamHeaders,
@@ -251,7 +376,7 @@ async function model(
   if (provider === 'claude' && typeof pendingQuery.model !== 'string')
     return modelError(provider, 400, 'invalid_request_error', 'model request names no model')
   if (provider === 'codex' && /\/images\/(?:generations|edits)$/.test(dispatch.endpoint))
-    return image(ai, gateway, pendingQuery, request.signal)
+    return image(limiter, ai, gateway, pendingQuery, request.signal)
   const meta = shape(pendingQuery)
   const countTokens =
     provider === 'claude' && new URL(dispatch.endpoint).pathname.endsWith('/count_tokens')
@@ -301,7 +426,7 @@ async function model(
     }
   }
   const started = Date.now()
-  const first = await firstByte(start, request.signal, firstByteMs)
+  const first = await firstByte(limiter, start, request.signal, firstByteMs)
   if (!first) {
     const response = modelError(
       provider,
@@ -338,10 +463,17 @@ async function model(
       ...meta,
     }),
   )
-  return new Response(first.reader ? replay(first.first, first.reader) : upstream.body, {
-    status: upstream.status,
-    headers: forwarded,
-  })
+  return new Response(
+    first.reader
+      ? replay(first.first, first.reader, first.release)
+      : first.done
+        ? null
+        : upstream.body,
+    {
+      status: upstream.status,
+      headers: forwarded,
+    },
+  )
 }
 
 function streamedRoute(
@@ -376,6 +508,7 @@ function streamedRoute(
 }
 
 async function relay(
+  limiter: FetchLimiter,
   provider: Contracts.ModelProvider,
   firstByteMs: number,
   signal: AbortSignal,
@@ -383,7 +516,7 @@ async function relay(
   start: (signal: AbortSignal) => Promise<Response>,
 ): Promise<Response> {
   const started = Date.now()
-  const first = await firstByte(start, signal, firstByteMs)
+  const first = await firstByte(limiter, start, signal, firstByteMs)
   const diagnostic = (status: number) => ({
     provider,
     transport: 'gateway-fetch',
@@ -413,13 +546,21 @@ async function relay(
   for (const [name, value] of upstream.headers)
     if (responseHeader.test(name)) forwarded.set(name, value)
   forwarded.set('x-nanocode-model-diagnostic', JSON.stringify(diagnostic(upstream.status)))
-  return new Response(first.reader ? replay(first.first, first.reader) : upstream.body, {
-    status: upstream.status,
-    headers: forwarded,
-  })
+  return new Response(
+    first.reader
+      ? replay(first.first, first.reader, first.release)
+      : first.done
+        ? null
+        : upstream.body,
+    {
+      status: upstream.status,
+      headers: forwarded,
+    },
+  )
 }
 
 async function warm(
+  limiter: FetchLimiter,
   ai: Ai,
   gateway: string,
   serviceTier: string,
@@ -434,46 +575,56 @@ async function warm(
   if (typeof dispatch.model !== 'string') return json({ error: 'warm-up names no model' }, 400)
   if (dispatch.provider === 'antigravity')
     return json({ error: 'AI Gateway does not support the antigravity provider' }, 400)
+  const release = await limiter.acquire(request.signal)
   let upstream: Response
-  if (dispatch.provider === 'codex') {
-    const opened = ai.gateway(gateway)
-    try {
-      upstream = await opened.run({
-        provider: 'openai',
-        endpoint: 'responses',
-        headers: { 'content-type': 'application/json' },
-        query: {
-          model: dispatch.model,
-          input: 'ok',
-          max_output_tokens: 16,
-          reasoning: { effort: 'low' },
-          store: false,
-          ...(serviceTier ? { service_tier: serviceTier } : {}),
+  try {
+    if (dispatch.provider === 'codex') {
+      const opened = ai.gateway(gateway)
+      try {
+        upstream = await opened.run({
+          provider: 'openai',
+          endpoint: 'responses',
+          headers: { 'content-type': 'application/json' },
+          query: {
+            model: dispatch.model,
+            input: 'ok',
+            max_output_tokens: 16,
+            reasoning: { effort: 'low' },
+            store: false,
+            ...(serviceTier ? { service_tier: serviceTier } : {}),
+          },
+        })
+      } finally {
+        ;(opened as Partial<Disposable>)[Symbol.dispose]?.()
+      }
+    } else {
+      const catalog = catalogModel(dispatch.model)
+      upstream = (await ai.run(
+        catalog,
+        { model: catalog, max_tokens: 1, messages: [{ role: 'user', content: 'ok' }] },
+        {
+          gateway: { id: gateway },
+          returnRawResponse: true,
+          extraHeaders: { 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
         },
-      })
-    } finally {
-      ;(opened as Partial<Disposable>)[Symbol.dispose]?.()
+      )) as unknown as Response
     }
-  } else {
-    const catalog = catalogModel(dispatch.model)
-    upstream = (await ai.run(
-      catalog,
-      { model: catalog, max_tokens: 1, messages: [{ role: 'user', content: 'ok' }] },
-      {
-        gateway: { id: gateway },
-        returnRawResponse: true,
-        extraHeaders: { 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      },
-    )) as unknown as Response
+    await upstream.body?.cancel()
+  } finally {
+    release()
   }
-  await upstream.body?.cancel()
   return new Response(null, {
     status: upstream.ok ? 204 : 502,
     headers: { 'cache-control': 'no-store' },
   })
 }
 
-async function prime(ai: Ai, gateway: string, request: Request): Promise<Response> {
+async function prime(
+  limiter: FetchLimiter,
+  ai: Ai,
+  gateway: string,
+  request: Request,
+): Promise<Response> {
   let dispatch: { provider?: unknown; model?: unknown }
   try {
     dispatch = JSON.parse(request.headers.get('x-nanocode-model') ?? '')
@@ -483,38 +634,44 @@ async function prime(ai: Ai, gateway: string, request: Request): Promise<Respons
   if (typeof dispatch.model !== 'string') return json({ error: 'prime names no model' }, 400)
   if (dispatch.provider === 'antigravity')
     return json({ error: 'AI Gateway does not support the antigravity provider' }, 400)
+  const release = await limiter.acquire(request.signal)
   let upstream: Response
-  if (dispatch.provider === 'codex') {
-    const opened = ai.gateway(gateway)
-    try {
-      upstream = await opened.run({
-        provider: 'openai',
-        endpoint: 'responses',
-        headers: { 'content-type': 'application/json' },
-        query: { model: dispatch.model, input: 'ok', max_output_tokens: 0, store: false },
-      })
-    } finally {
-      ;(opened as Partial<Disposable>)[Symbol.dispose]?.()
+  try {
+    if (dispatch.provider === 'codex') {
+      const opened = ai.gateway(gateway)
+      try {
+        upstream = await opened.run({
+          provider: 'openai',
+          endpoint: 'responses',
+          headers: { 'content-type': 'application/json' },
+          query: { model: dispatch.model, input: 'ok', max_output_tokens: 0, store: false },
+        })
+      } finally {
+        ;(opened as Partial<Disposable>)[Symbol.dispose]?.()
+      }
+    } else {
+      const catalog = catalogModel(dispatch.model)
+      upstream = (await ai.run(
+        catalog,
+        { model: catalog, max_tokens: 0, messages: [{ role: 'user', content: 'ok' }] },
+        {
+          gateway: { id: gateway },
+          returnRawResponse: true,
+          extraHeaders: { 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        },
+      )) as unknown as Response
     }
-  } else {
-    const catalog = catalogModel(dispatch.model)
-    upstream = (await ai.run(
-      catalog,
-      { model: catalog, max_tokens: 0, messages: [{ role: 'user', content: 'ok' }] },
-      {
-        gateway: { id: gateway },
-        returnRawResponse: true,
-        extraHeaders: { 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      },
-    )) as unknown as Response
+    await upstream.body?.cancel()
+  } finally {
+    release()
   }
-  await upstream.body?.cancel()
   return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } })
 }
 
 export function create(ai: Ai, options: create.Options): App.PrivateBinding {
   const firstByteMs = options.firstByteMs ?? 45_000
   const gateway = options.id
+  const limiter = createFetchLimiter(options.maxConcurrentFetches ?? cloudflareMaxConcurrentFetches)
   const serviceTier = options.serviceTier ?? ''
   const token = options.token
   if (token !== undefined && serviceTier) throw new StreamedServiceTierError()
@@ -523,10 +680,11 @@ export function create(ai: Ai, options: create.Options): App.PrivateBinding {
     async fetch(request: Request): Promise<Response> {
       const { pathname } = new URL(request.url)
       if (pathname === '/model' && request.method === 'POST')
-        return model(ai, gateway, serviceTier, token, firstByteMs, request)
+        return model(limiter, ai, gateway, serviceTier, token, firstByteMs, request)
       if (pathname === '/warm' && request.method === 'POST')
-        return warm(ai, gateway, serviceTier, request)
-      if (pathname === '/prime' && request.method === 'POST') return prime(ai, gateway, request)
+        return warm(limiter, ai, gateway, serviceTier, request)
+      if (pathname === '/prime' && request.method === 'POST')
+        return prime(limiter, ai, gateway, request)
       if (pathname === '/socket')
         return json(
           {
@@ -552,6 +710,7 @@ export declare namespace create {
   type Options = {
     firstByteMs?: number | undefined
     id: string
+    maxConcurrentFetches?: number | undefined
     serviceTier?: string | undefined
     token?: string | undefined
   }

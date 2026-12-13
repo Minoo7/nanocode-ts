@@ -1,6 +1,5 @@
 import * as AgentRuntime from '../../AgentRuntime.ts'
 import type * as Bash from '../../bash/Bash.ts'
-import type * as GitHub from '../../bash/GitHub.ts'
 import * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
 import * as PlanModels from '../../client/Plans.ts'
 import * as Subagents from '../../client/Subagents.ts'
@@ -290,6 +289,64 @@ type DeferredGate = {
   flushed: boolean
   req: Lease.transaction.Request
   requestId: string
+}
+
+function sqlBytesEqual(a: Contracts.SqlValue, b: Contracts.SqlValue): boolean {
+  if (a === b) return true
+  const toView = (value: Contracts.SqlValue): Uint8Array | undefined => {
+    if (value instanceof ArrayBuffer) return new Uint8Array(value)
+    if (ArrayBuffer.isView(value))
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    return undefined
+  }
+  const va = toView(a)
+  const vb = toView(b)
+  if (!va || !vb || va.byteLength !== vb.byteLength) return false
+  for (let i = 0; i < va.byteLength; i++) if (va[i] !== vb[i]) return false
+  return true
+}
+
+function cloneSqlValue(value: Contracts.SqlValue): Contracts.SqlValue {
+  if (value instanceof ArrayBuffer) return value.slice(0)
+  if (ArrayBuffer.isView(value)) {
+    const copy = new Uint8Array(value.byteLength)
+    copy.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+    return copy.buffer
+  }
+  return value
+}
+
+function lookupDeferredTemplate(
+  deferred: DeferredGate,
+  req: Lease.transaction.Request,
+): Contracts.SqlValue | undefined {
+  if (req.kind !== 'log' || req.access !== 'read' || req.statements.length !== 1) return undefined
+  const readStmt = req.statements[0]
+  if (
+    !readStmt ||
+    readStmt.length !== 2 ||
+    readStmt[0] !== 'SELECT body FROM mws_template WHERE digest = ?1'
+  )
+    return undefined
+  const target = readStmt[1]
+  if (target === undefined || target === null) return undefined
+  for (let i = deferred.req.statements.length - 1; i >= 0; i--) {
+    const stmt = deferred.req.statements[i]
+    if (
+      stmt &&
+      stmt.length >= 3 &&
+      typeof stmt[0] === 'string' &&
+      /^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+mws_template\s*\(\s*digest\s*,\s*body\s*\)/i.test(
+        stmt[0],
+      ) &&
+      stmt[1] !== undefined &&
+      stmt[2] !== undefined &&
+      sqlBytesEqual(stmt[1], target)
+    ) {
+      return cloneSqlValue(stmt[2])
+    }
+  }
+  return undefined
 }
 
 type DeferredGateAttachment = {
@@ -3861,10 +3918,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               req.access === 'write' &&
               req.statements.length > 0
             ) {
-              const lastSql = req.statements[req.statements.length - 1]?.[0]
               const isClosingGate =
-                typeof lastSql === 'string' &&
-                /^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+mws_gate\b/i.test(lastSql) &&
+                req.statements.some(
+                  (stmt) =>
+                    typeof stmt[0] === 'string' &&
+                    /^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+mws_gate\b/i.test(stmt[0]),
+                ) &&
                 req.statements.every(
                   (stmt) => typeof stmt[0] === 'string' && !/\bRETURNING\b/i.test(stmt[0]),
                 )
@@ -3882,6 +3941,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }
             }
             if (ref.deferredGate && !ref.deferredGate.flushed) {
+              const cachedTemplate = lookupDeferredTemplate(ref.deferredGate, req)
+              if (cachedTemplate !== undefined) {
+                return { kind: 'rows', rows: [[[cachedTemplate]]] }
+              }
               await flushDeferredGate()
             }
             return openControl().sqlTransaction(req)
