@@ -4,6 +4,7 @@ import type * as Command from '../bash/Command.ts'
 import type * as FileSystem from '../bash/FileSystem.ts'
 import type * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
+import type * as SqlFileSystem from '../bash/SqlFileSystem.ts'
 import * as Contracts from '../Contracts.ts'
 import type * as HostCells from '../HostCells.ts'
 import * as EventHub from '../EventHub.ts'
@@ -766,9 +767,16 @@ export function compose<E extends Env>(
       } catch {
         return
       }
+      const storedProvider = this.metadata.get('model_provider')
       const descriptor: SessionDescriptor = {
         account_id: authority.account_id,
         codex_subscription: false,
+        ...(storedProvider === 'antigravity' ||
+        storedProvider === 'claude' ||
+        storedProvider === 'codex' ||
+        storedProvider === 'pi'
+          ? { provider: storedProvider }
+          : {}),
         session_id: this.metadata.get('session_id') ?? '',
         session_name: authority.session_name,
         subscription: false,
@@ -1676,6 +1684,7 @@ export function compose<E extends Env>(
      * request id still queued in pending_turns.
      */
     async readOpen(request: {
+      events?: { after: number; limit: number; max_bytes: number } | undefined
       request_id?: string | undefined
       scope: string
       skip_read_ahead?: boolean | undefined
@@ -1705,6 +1714,19 @@ export function compose<E extends Env>(
           ...meta,
           active_running: true,
           ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
+        }
+      }
+      if (request.events !== undefined && request.scope === ownerScope) {
+        const recent = this.eventHub.recentPage(
+          request.events.after,
+          request.events.limit,
+          request.events.max_bytes,
+        )
+        if (recent !== undefined) {
+          return {
+            ...meta,
+            recent_events: recent,
+          }
         }
       }
       if (request.skip_read_ahead || !meta.has_gates || meta.session_id === undefined) return meta
@@ -2739,7 +2761,7 @@ export function compose<E extends Env>(
     private published(scope: string, events: Contracts.LoggedEvent[], bytes: number[]): void {
       if (!events.length || this.deleted) return
       this.counts.events_written += events.length
-      this.eventHub.publish(events, bytes)
+      if (scope === ownerScope) this.eventHub.publish(events, bytes)
       for (const [socket, watcher] of this.watchSockets) {
         if (watcher.scope !== scope) continue
         const before = watcher.state.cursor
@@ -3910,6 +3932,7 @@ export declare namespace create {
     workspace?:
       | false
       | {
+          blobs?(authority: SessionAuthority, env: E): SqlFileSystem.BlobStore | undefined
           commands?:
             | Record<string, Command.Handler>
             | ((authority: SessionAuthority, env: E) => Record<string, Command.Handler>)
@@ -3920,6 +3943,7 @@ export declare namespace create {
                 authority: SessionAuthority,
                 env: E,
               ) => Record<string, string> | Promise<Record<string, string>>)
+          externalThresholdBytes?: number
           files?: Record<string, string>
           github?: GitHub.Options
           interpreter?:

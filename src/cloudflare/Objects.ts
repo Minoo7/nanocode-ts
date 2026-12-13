@@ -32,7 +32,7 @@ export type Options<E = App.Env> = {
   activeCacheMs?: number
   chaos?: boolean
   hands?: 'always' | 'attached'
-  runner(env: E): Runner
+  runner(env: E, call: Call): Runner
   valueLimit?: number
 }
 
@@ -52,49 +52,72 @@ export type ReturnType<E = App.Env> = {
 export function create<E = App.Env>(options: Options<E>): ReturnType<E> {
   const { AgentSession } = App.compose(
     options as unknown as App.create.Options<App.Env>,
-    () => remote(options.runner as unknown as (env: App.Env) => Runner),
+    () => remote(options.runner as unknown as (env: App.Env, call: Call) => Runner),
     { remoteRunner: true },
   )
   return { AgentSession: AgentSession as unknown as SessionObjectConstructor<E> }
 }
 
-function remote<E extends App.Env>(runner: (env: E) => Runner): AppRunner.create.ReturnType<E> {
-  let lastEnv: E | undefined
-  const envs = new Map<string, E>()
+function remote<E extends App.Env>(
+  runner: (env: E, call: Call) => Runner,
+): AppRunner.create.ReturnType<E> {
+  const entries = new Map<string, { call: Call; env: E }>()
   const keyOf = (account: string, name: string) => account + '\0' + name
-  const resolve = (env: E): Runner => {
-    lastEnv = env
-    return runner(env)
+  const resolve = (env: E, target: Call): Runner => {
+    entries.set(keyOf(target.account, target.name), { call: target, env })
+    return runner(env, target)
   }
   return {
     evict: async (account, name, options) => {
       const key = keyOf(account, name)
-      const env = envs.get(key) ?? lastEnv
-      envs.delete(key)
-      if (env === undefined) return
-      await runner(env).evict(account, name, options)
+      const entry = entries.get(key)
+      entries.delete(key)
+      if (!entry) return
+      await runner(entry.env, entry.call).evict(account, name, options)
     },
-    handleCancel: (requestId, env, params) => resolve(env).cancel(call(params), requestId),
-    handleEvents: (request, env, params) => resolve(env).events(call(params), request),
-    handleFiles: (request, env, params, rest) => resolve(env).files(call(params), request, rest),
-    handleReadTurn: (requestId, env, _ctx, params) =>
-      resolve(env).readTurn(call(params), requestId),
-    handleSideQuestion: (request, env, params) => resolve(env).sideQuestion(call(params), request),
-    handleSubagents: (request, env, _ctx, params, item, action) =>
-      resolve(env).subagents(call(params), request, item, action),
-    handleTurn: (request, env, _ctx, params) => resolve(env).turn(call(params), request),
-    handleWarm: (request, env, params) => resolve(env).warm(call(params), request),
+    handleCancel: (requestId, env, params) => {
+      const target = call(params)
+      return resolve(env, target).cancel(target, requestId)
+    },
+    handleEvents: (request, env, params) => {
+      const target = call(params)
+      return resolve(env, target).events(target, request)
+    },
+    handleFiles: (request, env, params, rest) => {
+      const target = call(params)
+      return resolve(env, target).files(target, request, rest)
+    },
+    handleReadTurn: (requestId, env, _ctx, params) => {
+      const target = call(params)
+      return resolve(env, target).readTurn(target, requestId)
+    },
+    handleSideQuestion: (request, env, params) => {
+      const target = call(params)
+      return resolve(env, target).sideQuestion(target, request)
+    },
+    handleSubagents: (request, env, _ctx, params, item, action) => {
+      const target = call(params)
+      return resolve(env, target).subagents(target, request, item, action)
+    },
+    handleTurn: (request, env, _ctx, params) => {
+      const target = call(params)
+      return resolve(env, target).turn(target, request)
+    },
+    handleWarm: (request, env, params) => {
+      const target = call(params)
+      return resolve(env, target).warm(target, request)
+    },
     plans: undefined,
     resumeSession: async (env, params) => {
-      lastEnv = env
+      const target = call(params)
       const key = keyOf(params.account, params.name)
-      envs.set(key, env)
+      entries.set(key, { call: target, env })
       try {
-        const state = await runner(env).resume(call(params))
-        if (state === 'busy') envs.delete(key)
+        const state = await runner(env, target).resume(target)
+        if (state === 'busy') entries.delete(key)
         return state
       } catch (error) {
-        envs.delete(key)
+        entries.delete(key)
         throw error
       }
     },

@@ -1,14 +1,12 @@
 import * as AgentRuntime from '../../AgentRuntime.ts'
 import type * as Bash from '../../bash/Bash.ts'
 import type * as GitHub from '../../bash/GitHub.ts'
-import type * as Python from '../../bash/Python.ts'
-import type * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
+import * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
 import * as PlanModels from '../../client/Plans.ts'
 import * as Subagents from '../../client/Subagents.ts'
 import * as Contracts from '../../Contracts.ts'
 import * as Egress from '../../internal/Egress.ts'
 import * as Files from '../../internal/Files.ts'
-import * as InstructionsCache from '../../internal/InstructionsCache.ts'
 import * as Published from '../../internal/Published.ts'
 import * as Mcp from '../../Mcp.ts'
 import type * as App from '../App.ts'
@@ -57,6 +55,7 @@ export type ReadMeta = {
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   pending_turns: Lease.PendingTurn[]
+  recent_events?: Contracts.LogPage | undefined
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
@@ -140,6 +139,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
   readOpen(request: {
+    events?: { after: number; limit: number; max_bytes: number } | undefined
     request_id?: string | undefined
     scope: string
     skip_read_ahead?: boolean | undefined
@@ -213,8 +213,6 @@ const instructionsError = 'project_instructions must be a string of at most 3276
 const perRequestSocketHeaders = new Set(['thread-id', 'x-client-request-id', 'x-codex-turn-state'])
 
 const pythonCpuMs = 5_000
-
-const pythonDataPath = '/nanocode-ts/python.data'
 
 const pythonStepsPerMs = 42_000
 
@@ -574,46 +572,8 @@ function spareKey(request: Contracts.SpareSocket['request']): string {
   ])
 }
 
-async function assetData(env: unknown): Promise<ArrayBuffer | undefined> {
-  const assets = (env as { ASSETS?: { fetch(input: string): Promise<Response> } } | undefined)
-    ?.ASSETS
-  if (!assets) return undefined
-  const response = await assets.fetch('https://assets.invalid' + pythonDataPath)
-  if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + pythonDataPath)
-  return response.arrayBuffer()
-}
-
-let githubModule: Promise<typeof GitHub> | undefined
-function loadGitHub(): Promise<typeof GitHub> {
-  return (githubModule ??= import('../../bash/GitHub.ts'))
-}
-
-let sqlFileSystemModule: Promise<typeof SqlFileSystem> | undefined
-function loadSqlFileSystem(): Promise<typeof SqlFileSystem> {
-  return (sqlFileSystemModule ??= import('../../bash/SqlFileSystem.ts'))
-}
-
 function runtimeTotalBytes(runtime: AgentRuntime.AgentRuntime): number {
   return runtime.memoryBytes + runtime.externalMemoryBytes
-}
-
-async function loadPromptImages(
-  sql: Contracts.SqlHost,
-  scope: string,
-  images: readonly string[],
-  root: string,
-): Promise<string[]> {
-  const SqlFileSystem = await loadSqlFileSystem()
-  return Files.promptImages(SqlFileSystem.create(sql, { scope }), images, { root })
-}
-
-async function sciOption(
-  sci: Python.Sci | { fetch(input: string, init?: RequestInit): Promise<Response> } | undefined,
-): Promise<{ sci?: Python.Sci }> {
-  if (!sci) return {}
-  if ('run' in sci || 'module' in sci) return { sci }
-  const PythonSci = await import('../../bash/PythonSci.ts')
-  return { sci: PythonSci.remote(sci) }
 }
 
 async function bodyText(request: Request, limit: number): Promise<string | undefined> {
@@ -1635,6 +1595,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     spares.set(key, list)
   }
 
+  function workspaceFs(
+    sql: Contracts.SqlHost,
+    scope: string,
+    authority: App.SessionAuthority,
+    env: E,
+  ): SqlFileSystem.SqlFileSystem {
+    const workspace = app.workspace === false ? undefined : app.workspace
+    const blobs = workspace?.blobs?.(authority, env)
+    return SqlFileSystem.create(sql, {
+      ...(blobs ? { blobs } : {}),
+      ...(workspace?.externalThresholdBytes !== undefined
+        ? { externalThresholdBytes: workspace.externalThresholdBytes }
+        : {}),
+      scope,
+    })
+  }
+
   async function buildShell(
     sql: Contracts.SqlHost,
     scope: string,
@@ -1685,92 +1662,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         { knownReads },
       )
     }
-    const [Bash, GitHub, Sources, SqlFileSystem, Mount] = await Promise.all([
-      import('../../bash/Bash.ts'),
-      loadGitHub(),
-      import('../../bash/Sources.ts'),
-      loadSqlFileSystem(),
-      workspace?.mounts ? import('../../bash/Mount.ts') : undefined,
-    ])
-    const sources = Sources.create({
-      archive:
-        workspace?.github?.archive === false
-          ? undefined
-          : (workspace?.github?.archive ??
-            ((owner, repo, ref) => GitHub.codeload({ owner, ref, repo }))),
-      fetch: cellFetch,
-      maxBytes: 32 * 1024 * 1024,
-      maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
-      token: workspace?.github?.token,
-    })
-    const storage = SqlFileSystem.create(sql, {
-      cache: true,
-      ...(plainWorkspace && workspaceEmpty ? { empty: true } : {}),
-      maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
+    const LocalWorkspace = await import('./LocalWorkspace.ts')
+    return LocalWorkspace.create({
+      authority,
+      cellFetch,
+      env,
+      plainWorkspace,
+      pythonCpuMs,
+      pythonStepsPerMs,
       scope,
-      sources,
-    })
-    const fs =
-      workspace?.mounts && Mount
-        ? Mount.create(storage, { mounts: workspace.mounts(authority, env) })
-        : storage
-    const resolved = await workspace?.resolve?.({ authority, env, fs })
-    const cwd = resolved?.cwd ?? workspace?.cwd ?? '/workspace'
-    if (plainWorkspace && cwd === '/workspace' && workspaceInstructions !== undefined) {
-      InstructionsCache.seed(storage, cwd, workspaceInstructions ?? undefined)
-    }
-    const baseEnv =
-      typeof workspace?.env === 'function' ? await workspace.env(authority, env) : workspace?.env
-    const shellEnv = baseEnv || resolved?.env ? { ...baseEnv, ...resolved?.env } : undefined
-    const commands =
-      typeof workspace?.commands === 'function'
-        ? workspace.commands(authority, env)
-        : workspace?.commands
-    const pythonModule =
-      workspace?.pythonModule && workspace.pythonModule !== false
-        ? workspace.pythonModule
-        : undefined
-    const pythonService = workspace?.python?.(env)
-    const sci = pythonService
-      ? { ...(await import('../../bash/PythonSci.ts')).rpc(pythonService), mode: 'all' as const }
-      : workspace?.pythonSci?.(env)
-    const python =
-      pythonModule || sci || workspace?.pythonUnavailable
-        ? {
-            cpuMs: workspace?.pythonCpuMs ?? pythonCpuMs,
-            data: workspace?.pythonData ? () => workspace.pythonData!(env) : () => assetData(env),
-            maxConcurrency: 1,
-            maxRetainBytes: Math.floor(workspaceMemoryBytes * 0.75),
-            module: pythonService ? false : pythonModule,
-            ...(await sciOption(sci)),
-            stepsPerMs: pythonStepsPerMs,
-            unavailable: workspace?.pythonUnavailable,
-          }
-        : undefined
-    if (pythonModule) {
-      void import('../../bash/internal/commands/rustpython.ts').then((mod) => {
-        IsolateMemory.registerOverhead('python', mod.retainedBytes)
-      })
-    }
-    if (workspace?.psh) {
-      void import('../../bash/internal/Psh.ts').then((mod) => {
-        IsolateMemory.registerOverhead('psh', mod.retainedBytes)
-      })
-    }
-    return Bash.create({
-      ...(commands ? { commands } : {}),
-      cwd,
-      ...(shellEnv ? { env: shellEnv } : {}),
-      fetch: cellFetch,
-      ...(workspace?.files ? { files: workspace.files } : {}),
-      fs,
-      github: { archive: false, ...workspace?.github },
-      limits: { maxMemoryBytes: workspaceMemoryBytes, ...workspace?.limits },
-      ...(workspace?.psh ? { psh: workspace.psh } : {}),
-      ...(python ? { python } : {}),
-      ...(workspace?.interpreter && workspace.interpreter !== false
-        ? { wasm: { interpreter: workspace.interpreter } }
-        : {}),
+      sql,
+      workspace,
+      workspaceEmpty,
+      workspaceFileBytes,
+      workspaceInstructions,
+      workspaceMemoryBytes,
     })
   }
 
@@ -1798,7 +1704,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       let resolved: Promise<typeof fetch> | undefined
       const get = (): Promise<typeof fetch> =>
-        (resolved ??= loadGitHub().then((GitHub) => {
+        (resolved ??= import('../../bash/GitHub.ts').then((GitHub) => {
           const raw = app.codeMode?.fetch
             ? app.codeMode.fetch(authority, env, subagent)
             : GitHub.archives(fetch)
@@ -2981,11 +2887,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         !parsed.images.every((path): path is string => typeof path === 'string') ||
         (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
           ? []
-          : await loadPromptImages(
-              remoteSql,
-              scope,
+          : await Files.promptImages(
+              workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
               parsed.images,
-              app.workspace?.cwd ?? '/workspace',
+              {
+                root: app.workspace?.cwd ?? '/workspace',
+              },
             )
       await runtime.submit(scope, {
         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
@@ -3611,6 +3518,28 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     try {
+      const specProvider = (
+        typeof input.provider === 'string' ? input.provider : descriptor.provider
+      ) as Contracts.ModelProvider | undefined
+      const specModel = typeof input.model === 'string' ? input.model : descriptor.model
+      const specPayer = (typeof input.payer === 'string' ? input.payer : descriptor.payer) as
+        | Contracts.Payer
+        | undefined
+      const specDescriptor =
+        subscribes && !existing ? ({ ...descriptor } as App.SessionDescriptor) : undefined
+      const specSub = specDescriptor
+        ? resolveSubscription(
+            specDescriptor,
+            specProvider ?? 'claude',
+            specModel,
+            specPayer,
+            env,
+            started,
+          ).then(
+            () => true,
+            () => false,
+          )
+        : undefined
       const begun = Lease.alive(
         await stub.begin({
           ...(acquireOptions.active ? { active: true } : {}),
@@ -3678,14 +3607,26 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor.project_instructions =
         (effectiveInput.project_instructions as string | undefined) || undefined
 
-      await resolveSubscription(
-        descriptor,
-        descriptor.provider ?? 'claude',
-        descriptor.model,
-        descriptor.payer,
-        env,
-        started,
-      )
+      const matchedSpec =
+        specSub !== undefined &&
+        specDescriptor !== undefined &&
+        (descriptor.provider ?? 'claude') === (specProvider ?? 'claude') &&
+        descriptor.model === specModel &&
+        descriptor.payer === specPayer &&
+        (await specSub)
+      if (matchedSpec && specDescriptor) {
+        descriptor.subscription = specDescriptor.subscription
+        descriptor.codex_subscription = specDescriptor.codex_subscription
+      } else {
+        await resolveSubscription(
+          descriptor,
+          descriptor.provider ?? 'claude',
+          descriptor.model,
+          descriptor.payer,
+          env,
+          started,
+        )
+      }
       if (
         !subscribes &&
         Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
@@ -3995,7 +3936,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           workspaceEmpty: begun.workspace_empty,
           workspaceInstructions: begun.workspace_instructions,
         })
-      const runtime = await open()
+      void openControl()
+        .connect()
+        .catch(() => undefined)
+      const runtime = await open().catch((error: unknown) => {
+        ref.control?.close()
+        throw error
+      })
       let sessionRef: WarmSession<E> | undefined
       const isolateId = IsolateMemory.register(
         {
@@ -4155,11 +4102,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         input.images.length === 0 ||
         (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
           ? []
-          : await loadPromptImages(
-              session.remoteSql,
-              scope,
+          : await Files.promptImages(
+              workspaceFs(session.remoteSql, scope, descriptor, env),
               input.images,
-              app.workspace?.cwd ?? '/workspace',
+              { root: app.workspace?.cwd ?? '/workspace' },
             )
       const submitted = await session.runtime.submit(scope, {
         ...(input.hand === undefined ? {} : { hand: input.hand as string }),
@@ -4356,11 +4302,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               input.images.length === 0 ||
               (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
                 ? []
-                : await loadPromptImages(
-                    session.remoteSql,
-                    scope,
+                : await Files.promptImages(
+                    workspaceFs(session.remoteSql, scope, descriptor, env),
                     input.images,
-                    app.workspace?.cwd ?? '/workspace',
+                    { root: app.workspace?.cwd ?? '/workspace' },
                   )
 
             const submitted = await session.runtime.submit(scope, {
@@ -4594,11 +4539,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 input.images.length === 0 ||
                 (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
                   ? []
-                  : await loadPromptImages(
-                      session.remoteSql,
-                      scope,
+                  : await Files.promptImages(
+                      workspaceFs(session.remoteSql, scope, descriptor, env),
                       input.images,
-                      app.workspace?.cwd ?? '/workspace',
+                      { root: app.workspace?.cwd ?? '/workspace' },
                     )
 
               const submitted = await session.runtime.submit(scope, {
@@ -5598,11 +5542,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return next
         })
       } else {
-        const meta = Lease.alive(await stub.readOpen({ scope }))
+        const meta = Lease.alive(
+          await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
+        )
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
-        if (!meta.has_gates) {
+        if (
+          meta.recent_events !== undefined &&
+          !(after > 0 && codexCalls && hasZeroUsageModelCall(meta.recent_events.events))
+        ) {
+          page = meta.recent_events
+        } else if (!meta.has_gates) {
           page = { events: [], has_more: false, next_cursor: after }
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
@@ -5794,10 +5745,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const url = new URL(request.url)
     if (request.method === 'GET') {
       const meta = Lease.alive(await stub.readMeta({ scope }))
-      const SqlFileSystem = await loadSqlFileSystem()
-      const fs = SqlFileSystem.create(RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }), {
+      const fs = workspaceFs(
+        RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }),
         scope,
-      })
+        params.descriptor,
+        env,
+      )
       return url.searchParams.has('list')
         ? await Files.listing(fs, rest, { root })
         : await Files.response(fs, rest, { root })
@@ -5815,8 +5768,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     )
     if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
     const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
-    const SqlFileSystem = await loadSqlFileSystem()
-    const fs = SqlFileSystem.create(remoteSql, { scope })
+    const fs = workspaceFs(remoteSql, scope, params.descriptor, env)
     const bytes = new Uint8Array(await request.arrayBuffer())
     const uploaded = await Files.upload(fs, url.searchParams.get('name') ?? '', bytes, {
       dir: root + '/uploads',

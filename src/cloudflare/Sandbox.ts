@@ -222,6 +222,9 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
       const fs = SqlFileSystem.create(sql, {
         ...(blobs ? { blobs } : {}),
         cache: true,
+        ...(options.externalThresholdBytes !== undefined
+          ? { externalThresholdBytes: options.externalThresholdBytes }
+          : {}),
         cacheMaxBytes: options.cacheMaxBytes ?? defaultSandboxCacheMaxBytes,
         ...(call.workspaceEmpty ? { empty: true, virtualDirs: [cwd, '/home/user', '/tmp'] } : {}),
         maxFileBytes,
@@ -376,6 +379,7 @@ export declare namespace create {
     blobs?: ((account: string, env: E) => SqlFileSystem.BlobStore | undefined) | undefined
     cacheMaxBytes?: number | undefined
     cwd?: string | undefined
+    externalThresholdBytes?: number | undefined
     fetch?: ((account: string, env: E) => typeof fetch) | undefined
     github?: GitHub.Options | undefined
     interpreter?:
