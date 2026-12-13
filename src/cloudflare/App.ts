@@ -4,6 +4,7 @@ import type * as Command from '../bash/Command.ts'
 import type * as FileSystem from '../bash/FileSystem.ts'
 import type * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
+import type * as SqlFileSystem from '../bash/SqlFileSystem.ts'
 import * as Contracts from '../Contracts.ts'
 import type * as HostCells from '../HostCells.ts'
 import * as EventHub from '../EventHub.ts'
@@ -750,9 +751,16 @@ export function compose<E extends Env>(
       } catch {
         return
       }
+      const storedProvider = this.metadata.get('model_provider')
       const descriptor: SessionDescriptor = {
         account_id: authority.account_id,
         codex_subscription: false,
+        ...(storedProvider === 'antigravity' ||
+        storedProvider === 'claude' ||
+        storedProvider === 'codex' ||
+        storedProvider === 'pi'
+          ? { provider: storedProvider }
+          : {}),
         session_id: this.metadata.get('session_id') ?? '',
         session_name: authority.session_name,
         subscription: false,
@@ -3930,6 +3938,7 @@ export declare namespace create {
     workspace?:
       | false
       | {
+          blobs?(authority: SessionAuthority, env: E): SqlFileSystem.BlobStore | undefined
           commands?:
             | Record<string, Command.Handler>
             | ((authority: SessionAuthority, env: E) => Record<string, Command.Handler>)
@@ -3940,6 +3949,7 @@ export declare namespace create {
                 authority: SessionAuthority,
                 env: E,
               ) => Record<string, string> | Promise<Record<string, string>>)
+          externalThresholdBytes?: number
           files?: Record<string, string>
           github?: GitHub.Options
           interpreter?:

@@ -28,7 +28,7 @@ export type Options<E extends App.Env> = Pick<
   App.create.Options<E>,
   'active' | 'activeCacheMs' | 'chaos' | 'hands' | 'valueLimit'
 > & {
-  runner(env: E): Runner
+  runner(env: E, call: Call): Runner
 }
 
 export function create<E extends App.Env>(
@@ -42,23 +42,35 @@ export function create<E extends App.Env>(
   return { AgentSession }
 }
 
-function remote<E extends App.Env>(runner: (env: E) => Runner): AppRunner.create.ReturnType<E> {
+function remote<E extends App.Env>(runner: (env: E, call: Call) => Runner): AppRunner.create.ReturnType<E> {
   const refuse = async (): Promise<never> => {
     throw new Error('this script holds only the session objects; the Worker serves this route')
   }
   return {
     // SessionRunner.resume evicts on the Worker, where resumeSession warmed the session.
     evict: async () => {},
-    handleCancel: (requestId, env, params) => runner(env).cancel(call(params), requestId),
+    handleCancel: (requestId, env, params) => {
+      const target = call(params)
+      return runner(env, target).cancel(target, requestId)
+    },
     handleEvents: refuse,
     handleFiles: refuse,
     handleReadTurn: refuse,
     handleSideQuestion: refuse,
     handleSubagents: refuse,
-    handleTurn: (request, env, _ctx, params) => runner(env).turn(call(params), request),
-    handleWarm: (request, env, params) => runner(env).warm(call(params), request),
+    handleTurn: (request, env, _ctx, params) => {
+      const target = call(params)
+      return runner(env, target).turn(target, request)
+    },
+    handleWarm: (request, env, params) => {
+      const target = call(params)
+      return runner(env, target).warm(target, request)
+    },
     plans: undefined,
-    resumeSession: (env, params) => runner(env).resume(call(params)),
+    resumeSession: (env, params) => {
+      const target = call(params)
+      return runner(env, target).resume(target)
+    },
     warmCount: () => 0,
   }
 }
