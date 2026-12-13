@@ -1,7 +1,8 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import * as RustPython from '../bash/internal/commands/rustpython.ts'
 import type * as PythonTypes from '../bash/Python.ts'
-import * as PythonSci from '../bash/PythonSci.ts'
+import * as PythonDirect from '../bash/internal/PythonDirect.ts'
+import type * as PythonSci from '../bash/PythonSci.ts'
 import * as IsolateMemory from './internal/IsolateMemory.ts'
 
 export type Env = {
@@ -72,7 +73,7 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
     run(request: PythonTypes.SciRequest, spawn?: PythonTypes.Spawn, vfs?: PythonTypes.Vfs) {
       const controller = request.runId ? new AbortController() : undefined
       if (request.runId && controller) activeControllers.set(request.runId, controller)
-      return PythonSci.run(
+      return PythonDirect.run(
         request,
         {
           data: loadData(this.env),
@@ -97,7 +98,7 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
 
   const handler: ExportedHandler<E> = {
     fetch(request, env) {
-      return PythonSci.serve(request, {
+      return PythonDirect.serve(request, {
         data: loadData(env),
         ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
         maxMemoryBytes,

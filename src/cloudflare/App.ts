@@ -531,7 +531,10 @@ export function compose<E extends Env>(
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
   const runner = makeRunner({
     session: async (env, target) =>
-      sessionObject(env, { account: target.account, name: target.name }) as unknown as AppRunner.AgentSessionStub,
+      sessionObject(env, {
+        account: target.account,
+        name: target.name,
+      }) as unknown as AppRunner.AgentSessionStub,
     valueLimit,
   })
   const plans = runner.plans
@@ -999,7 +1002,10 @@ export function compose<E extends Env>(
               parentName = parsed.session_name
             }
           } catch {}
-          const parentStub = sessionObject(this.env, { account: parentAccount, name: parentName }) as unknown as AppRunner.AgentSessionStub
+          const parentStub = sessionObject(this.env, {
+            account: parentAccount,
+            name: parentName,
+          }) as unknown as AppRunner.AgentSessionStub
           await parentStub.childDone({
             request_id: childRequestId,
             session_id: childInfo.spec.session_id,
@@ -1941,9 +1947,11 @@ export function compose<E extends Env>(
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       if (request.delay_ms === null) {
-        this.metadata.delete('recovery_failures')
-        this.metadata.delete('recovery_handoff')
-        this.metadata.delete('active_request_id')
+        this.metadata.transaction(() => {
+          this.metadata.delete('recovery_failures')
+          this.metadata.delete('recovery_handoff')
+          this.metadata.delete('active_request_id')
+        })
         await this.releaseAlarm()
       } else {
         await this.writeAlarm(Date.now() + request.delay_ms)
@@ -2025,8 +2033,7 @@ export function compose<E extends Env>(
           }
           if (!this.deleted) {
             if (request.alarm_ms === null) {
-              if (!this.hasRows('pending_turns'))
-                await this.releaseAlarm().catch(() => undefined)
+              if (!this.hasRows('pending_turns')) await this.releaseAlarm().catch(() => undefined)
             } else if (request.alarm_ms !== undefined) {
               await this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
             }

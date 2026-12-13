@@ -1,9 +1,8 @@
-import { CommandError, type CommandContext, type CommandHandler } from '../Shell.ts'
+import { CommandError, type CommandContext, type CommandHandler } from '../Context.ts'
 import { FsError } from '../../FileSystem.ts'
-import { decode, encode, parentOf } from '../Fs.ts'
+import { decode, encode, mkdirs, parentOf } from '../Fs.ts'
 import { globRegExp } from '../Text.ts'
 import { transform } from './archive.ts'
-import { mkdirs } from './files.ts'
 import { lstatOf, pause } from './util.ts'
 
 type ZipEntry = {

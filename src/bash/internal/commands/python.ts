@@ -1,9 +1,8 @@
-import { CommandError, type CommandContext, type CommandHandler } from '../Shell.ts'
+import { CommandError, type CommandContext, type CommandHandler } from '../Context.ts'
 import { FsError, type FileSystem, type SyncFileSystem } from '../../FileSystem.ts'
-import { breathe, decode, encode, parentOf } from '../Fs.ts'
+import { breathe, decode, encode, mkdirs, parentOf } from '../Fs.ts'
 import * as WasmModule from '../../../internal/WasmModule.ts'
-import * as Psh from '../Psh.ts'
-import { mkdirs } from './files.ts'
+import type * as Psh from '../Psh.ts'
 import * as Journal from './journal.ts'
 import { pip, shippedModules, sitePackages, unsupportedImport } from './pip.ts'
 import * as RustPython from './rustpython.ts'
@@ -308,6 +307,7 @@ export function pythonCommands(
   options: PythonOptions = {},
   psh?: WasmModule.Source,
   host?: Host,
+  pshRunner?: typeof Psh,
 ): Record<string, CommandHandler> {
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024
   const carriedKey: object =
@@ -341,12 +341,13 @@ export function pythonCommands(
     const modules = sci?.modules ?? sciModules
     const pshMod = WasmModule.peek(psh)
     const run = {
-      engine: pshMod ? Psh.peek(pshMod) : undefined,
+      engine: pshMod && pshRunner ? pshRunner.peek(pshMod) : undefined,
       host,
       maxBytes,
       maxConcurrency: options.maxConcurrency,
       maxRetainBytes: options.maxRetainBytes,
       packages: options.packages,
+      pshRunner,
       stdin,
       cpuMs: options.cpuMs,
       stepsPerMs: options.stepsPerMs,
@@ -368,8 +369,8 @@ export function pythonCommands(
       ctx.stderr.write(missing + '\n')
       return 126
     }
-    if (!run.engine && !host && psh !== undefined)
-      run.engine = await Psh.load(await WasmModule.resolve(psh))
+    if (!run.engine && !host && psh !== undefined && pshRunner)
+      run.engine = await pshRunner.load(await WasmModule.resolve(psh))
     const status = await executeRust(ctx, compiled, { ...run, sci: sci && modules })
     return status === 'sci' ? runSci(ctx, sci!, run) : status
   }
@@ -845,6 +846,7 @@ async function executeRust(
     maxConcurrency?: number | undefined
     maxRetainBytes?: number | undefined
     packages?: PythonOptions['packages']
+    pshRunner?: typeof Psh | undefined
     sci?: readonly string[] | undefined
     stdin: string
     stepsPerMs: number | undefined
@@ -866,6 +868,7 @@ async function executeRust(
   const runMark = journal.mark()
   const files = journal.files
   const engine = options.engine
+  const pshRunner = options.pshRunner
   const host = options.host
   const known: Known[] = []
   let spawned = 0
@@ -906,7 +909,7 @@ async function executeRust(
   }
   const now = (child: RustPython.Child): RustPython.Exited | 'host' | FsError['code'] => {
     const name = program(child.argv[0] ?? '')
-    if (!engine) return 'host'
+    if (!engine || !pshRunner) return 'host'
     const fs: FileSystem = {
       list: async (path) => files.list(path),
       mkdir: async (path) => files.mkdir(path),
@@ -917,14 +920,14 @@ async function executeRust(
       sync: files,
       write: async (path, data, append) => files.write(path, data, append),
     }
-    const ran = Psh.runNow(engine, {
+    const ran = pshRunner.runNow(engine, {
       commandFs: fs,
       commands: new Map(),
       cwd: child.cwd,
       env: child.env,
       fetch: undefined,
       fs,
-      identity: Psh.identity(child.env),
+      identity: pshRunner.identity(child.env),
       kept: undefined,
       limits: {
         depth: ctx.limits.maxCallDepth,

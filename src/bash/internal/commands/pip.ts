@@ -1,8 +1,7 @@
-import { CommandError, type CommandContext } from '../Shell.ts'
+import { CommandError, type CommandContext } from '../Context.ts'
 import { FsError, type FileSystem } from '../../FileSystem.ts'
-import { decode, encode, parentOf } from '../Fs.ts'
+import { decode, encode, mkdirs, parentOf } from '../Fs.ts'
 import { untar } from './archive.ts'
-import { mkdirs } from './files.ts'
 import { contents, readEntries, unsafe } from './zip.ts'
 import { embeddedDist, embeddedDistList, type EmbeddedPackage } from '../python/index.ts'
 

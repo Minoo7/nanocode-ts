@@ -21,7 +21,9 @@ import {
 import * as IsolateMemory from './IsolateMemory.ts'
 import * as ControlChannel from './ControlChannel.ts'
 import * as Lease from './Lease.ts'
+import type * as LocalWorkspace from './LocalWorkspace.ts'
 import * as RemoteSql from './RemoteSql.ts'
+import * as SandboxClient from './SandboxClient.ts'
 import * as SessionOptions from './SessionOptions.ts'
 import {
   codexSwitches,
@@ -1716,8 +1718,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               ['/workspace/AGENTS.md', workspaceInstructions ?? null],
             ])
           : undefined
-      const Sandbox = await import('../Sandbox.ts')
-      return Sandbox.workspace(
+      return SandboxClient.workspace(
         () => {
           const current = workspace?.sandbox?.(ref.env)
           if (!current) throw new Error('SANDBOX binding is not configured')
@@ -1737,8 +1738,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         { knownReads },
       )
     }
-    const LocalWorkspace = await import('./LocalWorkspace.ts')
-    return LocalWorkspace.create({
+    if (!options.localWorkspace) {
+      throw new Error(
+        'local workspace is unavailable in split mode; configure workspace.sandbox or workspace: false',
+      )
+    }
+    return options.localWorkspace({
       authority,
       cellFetch,
       env,
@@ -2767,8 +2772,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
         await syncHands(runtime, ref, scope)
         let driven: Contracts.Driven
+        const driveCall = runtime.drive(activeId)
+        let activeCalls = readingPromises.get(runtime)
+        if (!activeCalls) {
+          activeCalls = new Set()
+          readingPromises.set(runtime, activeCalls)
+        }
+        const trackedDrive = driveCall.catch(() => undefined)
+        activeCalls.add(trackedDrive)
+        void trackedDrive.finally(() => {
+          activeCalls.delete(trackedDrive)
+          if (activeCalls.size === 0 && readingPromises.get(runtime) === activeCalls) {
+            readingPromises.delete(runtime)
+          }
+        })
         try {
-          driven = await Promise.race([runtime.drive(activeId), staleMoved])
+          driven = await Promise.race([driveCall, staleMoved])
         } catch (error) {
           if (zeroOutputAborted) {
             const report = await failTurnCleanly({
@@ -4163,65 +4182,86 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (!active || !session || active.runtime !== session.runtime || !session.runtime.reusable)
       return undefined
     if (input.thinking !== undefined) descriptor.thinking = input.thinking as Contracts.Thinking
-    const prep = await withWarmRead(key, session.runtime, async () => {
-      const rejected = await session.runtime.admit(
-        requestId,
-        session.metadata.model_provider ?? null,
-        descriptor.provider ?? 'claude',
-      )
-      if (rejected === 'reserved_request_id')
-        return { response: json({ error: 'request_id prefix is reserved' }, 400) }
-      if (rejected === 'provider_changed')
-        return {
-          response: json({ error: 'session provider is immutable; create a new session' }, 409),
+    let prep:
+      | { response: Response; submitted?: undefined }
+      | {
+          response?: undefined
+          submitted: Extract<Contracts.Submitted, { turn: Contracts.TurnView }>
         }
-      if (
-        descriptor.thinking !== undefined &&
-        typeof session.runtime.checkThinking === 'function'
-      ) {
-        try {
-          await session.runtime.checkThinking(descriptor.thinking)
-        } catch (error) {
-          if (error instanceof RemoteSql.StaleLeaseError || !session.runtime.reusable) throw error
+    try {
+      prep = await withWarmRead(key, session.runtime, async () => {
+        const rejected = await session.runtime.admit(
+          requestId,
+          session.metadata.model_provider ?? null,
+          descriptor.provider ?? 'claude',
+        )
+        if (rejected === 'reserved_request_id')
+          return { response: json({ error: 'request_id prefix is reserved' }, 400) }
+        if (rejected === 'provider_changed')
           return {
-            response: json({ error: error instanceof Error ? error.message : String(error) }, 400),
+            response: json({ error: 'session provider is immutable; create a new session' }, 409),
+          }
+        if (
+          descriptor.thinking !== undefined &&
+          typeof session.runtime.checkThinking === 'function'
+        ) {
+          try {
+            await session.runtime.checkThinking(descriptor.thinking)
+          } catch (error) {
+            if (error instanceof RemoteSql.StaleLeaseError || !session.runtime.reusable) throw error
+            return {
+              response: json(
+                { error: error instanceof Error ? error.message : String(error) },
+                400,
+              ),
+            }
           }
         }
-      }
-      const images =
-        app.workspace === false ||
-        !Array.isArray(input.images) ||
-        input.images.length === 0 ||
-        (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-          ? []
-          : await Files.promptImages(
-              workspaceFs(session.remoteSql, scope, descriptor, env),
-              input.images,
-              { root: app.workspace?.cwd ?? '/workspace' },
-            )
-      const submitted = await session.runtime.submit(scope, {
-        ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-        ...(images.length ? { images } : {}),
-        ...(Number.isSafeInteger(input.instruction_revision)
-          ? { instruction_revision: input.instruction_revision as number }
-          : {}),
-        metadata: descriptor,
-        prompt,
-        request_id: requestId,
+        const images =
+          app.workspace === false ||
+          !Array.isArray(input.images) ||
+          input.images.length === 0 ||
+          (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+            ? []
+            : await Files.promptImages(
+                workspaceFs(session.remoteSql, scope, descriptor, env),
+                input.images,
+                { root: app.workspace?.cwd ?? '/workspace' },
+              )
+        const submitted = await session.runtime.submit(scope, {
+          ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+          ...(images.length ? { images } : {}),
+          ...(Number.isSafeInteger(input.instruction_revision)
+            ? { instruction_revision: input.instruction_revision as number }
+            : {}),
+          metadata: descriptor,
+          prompt,
+          request_id: requestId,
+        })
+        if (submitted.submitted === 'too_large')
+          return {
+            response: json(
+              { bytes: submitted.bytes, error: tooLarge, limit: submitted.limit },
+              413,
+            ),
+          }
+        if (submitted.submitted === 'conflict')
+          return {
+            response: json(
+              { error: 'request_id already belongs to different input or authority' },
+              409,
+            ),
+          }
+        return { submitted }
       })
-      if (submitted.submitted === 'too_large')
-        return {
-          response: json({ bytes: submitted.bytes, error: tooLarge, limit: submitted.limit }, 413),
-        }
-      if (submitted.submitted === 'conflict')
-        return {
-          response: json(
-            { error: 'request_id already belongs to different input or authority' },
-            409,
-          ),
-        }
-      return { submitted }
-    })
+    } catch (error) {
+      if (error instanceof RemoteSql.StaleLeaseError) {
+        if (error.deleted) return json({ error: 'session deleted' }, 410)
+        await evict(key, session)
+        return undefined
+      }
+      throw error
+    }
     if (prep.response) return prep.response
     const report = prep.submitted!.turn.report
     if (!unfinishedStatuses.has(report.status)) return json(report, 200)
@@ -5615,25 +5655,36 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         next_cursor: rebased.length > 0 ? rebased[rebased.length - 1]!.seq : after,
       }
     } else {
+      let warmPage: Contracts.LogPage | undefined
       if (!driving.has(key) && held && held.runtime.reusable) {
         held.ref.env = env
         held.ref.stub = stub
         runConfig = held.metadata.run_config
         codexCalls = held.metadata.codex_calls
         hasSubagentEvents = held.ref.hasSubagentEvents ?? false
-        page = await withWarmRead(key, held.runtime, async () => {
-          const next = await held.runtime.page(scope, after, limit, { max_bytes: maxBytes })
-          if (after > 0 && codexCalls && hasZeroUsageModelCall(next.events)) {
-            priorModelCalls = await countPriorModelCalls(
-              held.runtime,
-              scope,
-              after,
-              maxPage,
-              eventPageDefaultBytes,
-            )
-          }
-          return next
-        })
+        try {
+          warmPage = await withWarmRead(key, held.runtime, async () => {
+            const next = await held.runtime.page(scope, after, limit, { max_bytes: maxBytes })
+            if (after > 0 && codexCalls && hasZeroUsageModelCall(next.events)) {
+              priorModelCalls = await countPriorModelCalls(
+                held.runtime,
+                scope,
+                after,
+                maxPage,
+                eventPageDefaultBytes,
+              )
+            }
+            return next
+          })
+        } catch (error) {
+          if (!(error instanceof RemoteSql.StaleLeaseError)) throw error
+          await evict(key, held)
+          if (error.deleted) return json({ error: 'session deleted' }, 410)
+          priorModelCalls = undefined
+        }
+      }
+      if (warmPage) {
+        page = warmPage
       } else {
         const meta = Lease.alive(
           await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
@@ -5952,15 +6003,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return json({ error: 'limit must be a positive integer' }, 400)
         if (afterId !== undefined && (!Number.isSafeInteger(afterId) || afterId < 0))
           return json({ error: 'after must be a nonnegative integer' }, 400)
-        if (held && held.runtime.reusable)
-          return json(
-            await withWarmRead(key, held.runtime, () =>
-              held.runtime.subagents.agentsPage({
-                ...(afterId === undefined ? {} : { after: afterId }),
-                limit: pageLimit,
-              }),
-            ),
-          )
+        if (held && held.runtime.reusable) {
+          try {
+            return json(
+              await withWarmRead(key, held.runtime, () =>
+                held.runtime.subagents.agentsPage({
+                  ...(afterId === undefined ? {} : { after: afterId }),
+                  limit: pageLimit,
+                }),
+              ),
+            )
+          } catch (error) {
+            if (!(error instanceof RemoteSql.StaleLeaseError)) throw error
+            await evict(key, held)
+            if (error.deleted) return json({ error: 'session deleted' }, 410)
+          }
+        }
         const cached = await stub.subagentDirectory({ scope })
         if (cached !== null) {
           const all = JSON.parse(cached) as Contracts.AgentDirectoryEntry[]
@@ -5987,10 +6045,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
 
       if (held && held.runtime.reusable) {
-        const agents = await withWarmRead(key, held.runtime, () => held.runtime.subagents.agents())
-        if (id === undefined) return json({ agents })
-        const found = agents.find((entry) => entry.agent_id === id)
-        return found ? json(found) : json({ error: 'subagent not found' }, 404)
+        try {
+          const agents = await withWarmRead(key, held.runtime, () =>
+            held.runtime.subagents.agents(),
+          )
+          if (id === undefined) return json({ agents })
+          const found = agents.find((entry) => entry.agent_id === id)
+          return found ? json(found) : json({ error: 'subagent not found' }, 404)
+        } catch (error) {
+          if (!(error instanceof RemoteSql.StaleLeaseError)) throw error
+          await evict(key, held)
+          if (error.deleted) return json({ error: 'session deleted' }, 410)
+        }
       }
       const cached = await stub.subagentDirectory({ scope })
       if (cached !== null) {
@@ -6201,6 +6267,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 export declare namespace create {
   type Options<E extends App.Env> = {
     app: App.create.Options<E>
+    localWorkspace?: typeof LocalWorkspace.create | undefined
     session(env: E, target: { account: string; name: string }): Promise<AgentSessionStub>
     valueLimit: number
   }
