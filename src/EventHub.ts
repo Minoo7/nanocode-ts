@@ -298,6 +298,34 @@ export function create(retained: () => number, retainedBytes: () => number) {
       }
     },
 
+    recentPage(after: number, limit: number, maxBytes: number): Contracts.LogPage | undefined {
+      if (!state.tail.length) return undefined
+      const firstSeq = state.tail[0].seq
+      if (after < firstSeq - 1) return undefined
+      let low = 0
+      let high = state.tail.length
+      while (low < high) {
+        const middle = (low + high) >> 1
+        if (state.tail[middle].seq > after) high = middle
+        else low = middle + 1
+      }
+      const events: Contracts.LoggedEvent[] = []
+      let bytes = 0
+      let index = low
+      while (index < state.tail.length && events.length < limit) {
+        const size = state.sizes[index] ?? 0
+        if (events.length > 0 && bytes + size > maxBytes) break
+        events.push(state.tail[index])
+        bytes += size
+        index++
+      }
+      return {
+        events,
+        has_more: index < state.tail.length,
+        next_cursor: events.length > 0 ? events[events.length - 1].seq : after,
+      }
+    },
+
     listening(): boolean {
       return state.listeners.size > 0
     },
