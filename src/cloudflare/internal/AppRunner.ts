@@ -1795,7 +1795,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E
     epoch: number
     readOnly?: boolean | undefined
-    subagents?: boolean | undefined
     ref: RunnerRef<E>
     scope: string
     sessionDate: string
@@ -2152,10 +2151,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const memoryBudget = runtimeMemoryBudgetBytes
     if (!app.module) throw new Error('App.create requires a WebAssembly module')
-    const gatesOnly = Boolean(openOptions.readOnly && app.readModule && !openOptions.subagents)
-    const runtimeModule = gatesOnly ? app.readModule! : app.module
-    const runtime = await AgentRuntime.instantiate(runtimeModule, sql, {
-      ...(app.readModule ? { read_module: app.readModule } : {}),
+    const runtime = await AgentRuntime.instantiate(app.module, sql, {
       ...(app.resumeModule ? { resume_module: app.resumeModule } : {}),
       ...(openOptions.readOnly
         ? {}
@@ -2174,20 +2170,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const cfg = SessionOptions.config(descriptor, {
       app,
-      attached: gatesOnly ? [] : openOptions.attachedHands,
-      both: gatesOnly ? false : both,
+      attached: openOptions.attachedHands,
+      both,
       child: ref.child,
       codexEndpoint,
       date: () => openOptions.sessionDate,
-      enabled: gatesOnly ? false : enabled,
+      enabled,
       env,
-      hands: gatesOnly ? false : handsMode,
+      hands: handsMode,
       limits,
-      mcpServers: gatesOnly ? [] : mcp.servers,
-      model: gatesOnly ? 'claude-sonnet-5-5' : model,
+      mcpServers: mcp.servers,
+      model,
       other,
       otherLimits,
-      provider: gatesOnly ? 'claude' : provider,
+      provider,
       scope,
       sessionId,
       shell,
@@ -4708,7 +4704,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     read: ReadMeta,
     env: E,
     params: SessionParams,
-    options?: { subagents?: boolean | undefined },
   ): Promise<AgentRuntime.AgentRuntime> {
     // Transient read-only opens (GET /turns/:id legacy fallback, GET /events, GET /subagents)
     // use the dedicated readOnly semaphore so active drives NEVER 503-livelock turn reading/draining.
@@ -4780,7 +4775,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ref,
         scope,
         sessionDate: meta.session_date ?? new Date().toISOString().slice(0, 10),
-        subagents: options?.subagents,
         sessionId: meta.session_id ?? '',
         sql: readSql,
         stub,
@@ -5678,9 +5672,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }),
             ),
           )
+        const cached = await stub.subagentDirectory({ scope })
+        if (cached !== null) {
+          const all = JSON.parse(cached) as Contracts.AgentDirectoryEntry[]
+          const filtered = afterId === undefined ? all : all.filter((entry) => entry.agent_id > afterId)
+          const page = filtered.slice(0, pageLimit)
+          const next = filtered.length > pageLimit ? (page[page.length - 1]?.agent_id ?? null) : null
+          return json({ agents: page, next_after_agent_id: next })
+        }
         const meta = Lease.alive(await stub.readMeta({ scope }))
         if (!meta.has_gates) return json({ agents: [], next_after_agent_id: null })
-        const runtime = await openReadOnlyRuntime(meta, env, params, { subagents: true })
+        const runtime = await openReadOnlyRuntime(meta, env, params)
         try {
           return json(
             await runtime.subagents.agentsPage({
@@ -5709,7 +5711,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const meta = Lease.alive(await stub.readMeta({ scope }))
       if (!meta.has_gates)
         return id === undefined ? json({ agents: [] }) : json({ error: 'subagent not found' }, 404)
-      const runtime = await openReadOnlyRuntime(meta, env, params, { subagents: true })
+      const runtime = await openReadOnlyRuntime(meta, env, params)
       try {
         const agents = await runtime.subagents.agents()
         if (id === undefined) return json({ agents })
