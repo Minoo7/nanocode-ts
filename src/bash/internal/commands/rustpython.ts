@@ -1,6 +1,6 @@
 import { FsError, type FileStat, type FileSystem, type SyncFileSystem } from '../../FileSystem.ts'
 import { decode, encode, parentOf } from '../Fs.ts'
-import { CommandError, budget, type CommandContext, type Limits } from '../Shell.ts'
+import { CommandError, budget, type CommandContext, type Limits } from '../Context.ts'
 
 type Exports = {
   memory: WebAssembly.Memory

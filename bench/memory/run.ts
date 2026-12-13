@@ -89,7 +89,7 @@ function parse(argv: readonly string[]): Config {
         throw new Error('--budgets takes none or positive MiB counts, got ' + value)
       return parsed * mebibyte
     })
-  const builds = (flags.get('builds') ?? 'current=.@dist/nanocode_wasm.wasm')
+  const builds = (flags.get('builds') ?? 'current=.@dist/nanocode_wasm_front.wasm')
     .split(',')
     .map((spec) => {
       const match = /^([^=]+)=([^@]+)@(.+)$/.exec(spec)
@@ -148,13 +148,16 @@ async function bundle(build: Build, dir: string) {
     for (const one of [...chunk.imports, ...chunk.dynamicImports])
       if (one.endsWith('.wasm')) wasm.add(one)
   }
-  if (!wasm.has('nanocode-ts/nanocode_wasm.wasm'))
-    throw new Error('the bundle does not import nanocode_wasm.wasm')
+  const mainWasm = wasm.has('nanocode-ts/nanocode_wasm_front.wasm')
+    ? 'nanocode-ts/nanocode_wasm_front.wasm'
+    : wasm.has('nanocode-ts/nanocode_wasm.wasm')
+      ? 'nanocode-ts/nanocode_wasm.wasm'
+      : null
+  if (!mainWasm)
+    throw new Error('the bundle does not import nanocode_wasm_front.wasm or nanocode_wasm.wasm')
   for (const specifier of wasm) {
     const file =
-      specifier === 'nanocode-ts/nanocode_wasm.wasm'
-        ? build.wasm
-        : Path.join(repository, 'dist', Path.basename(specifier))
+      specifier === mainWasm ? build.wasm : Path.join(repository, 'dist', Path.basename(specifier))
     if (specifier.endsWith('/python.wasm') || specifier.endsWith('/psh.wasm')) continue
     Fs.copyFileSync(file, Path.join(dir, Path.basename(specifier)))
     modules.push(

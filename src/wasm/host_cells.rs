@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     sync::Arc,
     time::Duration,
@@ -9,7 +9,10 @@ use std::{
 use nanocode::Tool;
 use nanocode_code_mode::{
     ToolContext, ToolDefinition, ToolOutput, ToolOutputBody, ToolOutputContent,
-    code_mode::CellJournals,
+    code_mode::{
+        CELL_JOURNAL_VERSION, CellJournalHeader, CellJournalSink, CellJournalUpdate, CellJournals,
+        JournaledCall, JournaledCallState,
+    },
     code_mode_description::normalize_identifier,
     code_mode_spec::{COMPLETED_STATUS, DEFAULT_YIELD, RUNNING_STATUS},
     embedded::{
@@ -25,11 +28,15 @@ use nanocode_sync::{
     Atom,
     future::{Either, select},
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    oneshot,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::bridge::{call, spawn};
+
+const UNKNOWN_OUTCOME: &str = "This nested call was running when its cell moved to another host; its outcome is unknown. Do not assume it did not run or automatically repeat it.";
+const UNRECORDED_CODE: &str = "CELL_UNRECORDED";
 
 thread_local! {
     static LIVE: RefCell<HashMap<u64, Live>> = RefCell::new(HashMap::new());
@@ -40,13 +47,196 @@ type Hands = (Arc<str>, Arc<dyn HandCalls>);
 
 #[derive(Default)]
 pub struct HostCells {
+    adopted: Atom<HashMap<String, Vec<Arc<dyn Tool>>>>,
     hands: Atom<Option<Hands>>,
+    sink: Option<Arc<dyn CellJournalSink>>,
+}
+
+impl HostCells {
+    fn with_sink(sink: Option<Arc<dyn CellJournalSink>>) -> Self {
+        Self {
+            adopted: Atom::new(HashMap::new()),
+            hands: Atom::new(None),
+            sink,
+        }
+    }
+
+    async fn load_unfinished(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<Option<(u64, String, Vec<JournaledCall>)>, CodeModeHostError> {
+        let Some(sink) = &self.sink else {
+            return Ok(None);
+        };
+        let journals = sink
+            .load(session_id)
+            .await
+            .map_err(CodeModeHostError::new)?;
+        Ok(journals
+            .into_iter()
+            .find(|entry| {
+                !entry.finished && !entry.calls.is_empty() && entry.origin_call_id == call_id
+            })
+            .map(|entry| (entry.cell_id, entry.script, entry.calls)))
+    }
 }
 
 struct Live {
+    journal: Option<Arc<JournalTracker>>,
     origin: String,
     receiver: Option<UnboundedReceiver<Update>>,
     session: String,
+}
+
+enum JournalOp {
+    Finish {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SaveCall {
+        call: Arc<JournaledCall>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+struct JournalTracker {
+    replay: RefCell<HashMap<u64, JournaledCall>>,
+    sender: UnboundedSender<JournalOp>,
+}
+
+impl JournalTracker {
+    fn start(
+        sink: Arc<dyn CellJournalSink>,
+        session_id: String,
+        cell_id: u64,
+        origin_call_id: String,
+        script: String,
+        tools: Arc<[Value]>,
+        replay_calls: Vec<JournaledCall>,
+    ) -> Arc<Self> {
+        let mut replay = HashMap::new();
+        let initial_calls: Vec<Arc<JournaledCall>> = replay_calls
+            .into_iter()
+            .map(|entry| {
+                replay.insert(entry.id, entry.clone());
+                Arc::new(entry)
+            })
+            .collect();
+        let was_replayed = !initial_calls.is_empty();
+        let (sender, mut receiver) = unbounded_channel::<JournalOp>();
+        spawn(async move {
+            let mut seq = 0u64;
+            let mut header_saved = false;
+            let mut initial = Some(initial_calls);
+            let header_data = CellJournalHeader {
+                max_output_tokens: None,
+                origin_call_id,
+                prelude: false,
+                script,
+                started_at_ms: None,
+                stored: BTreeMap::new(),
+                tools,
+                version: CELL_JOURNAL_VERSION,
+                yield_time_ms: millis(DEFAULT_YIELD),
+            };
+            while let Some(op) = receiver.recv().await {
+                match op {
+                    JournalOp::SaveCall { call, reply } => {
+                        let header = (!header_saved).then(|| header_data.clone());
+                        let mut calls = if header.is_some() {
+                            initial.take().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        calls.push(call);
+                        let update = CellJournalUpdate {
+                            calls,
+                            cell_id,
+                            content_returned: 0,
+                            entries: Vec::new(),
+                            entries_from: 0,
+                            finished: false,
+                            header,
+                            observer_call_id: None,
+                            observer_since_ms: None,
+                            observer_yield_ms: None,
+                            seq,
+                            session_id: session_id.clone(),
+                        };
+                        let result = sink.save(update).await;
+                        if result.is_ok() {
+                            header_saved = true;
+                            seq = seq.saturating_add(1);
+                        }
+                        let _ = reply.send(result);
+                    }
+                    JournalOp::Finish { reply } => {
+                        if !header_saved && !was_replayed {
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        let header = (!header_saved).then(|| header_data.clone());
+                        let calls = if header.is_some() {
+                            initial.take().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let update = CellJournalUpdate {
+                            calls,
+                            cell_id,
+                            content_returned: 0,
+                            entries: Vec::new(),
+                            entries_from: 0,
+                            finished: true,
+                            header,
+                            observer_call_id: None,
+                            observer_since_ms: None,
+                            observer_yield_ms: None,
+                            seq,
+                            session_id: session_id.clone(),
+                        };
+                        let result = sink.save(update).await;
+                        if result.is_ok() {
+                            seq = seq.saturating_add(1);
+                        }
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+        });
+        Arc::new(Self {
+            replay: RefCell::new(replay),
+            sender,
+        })
+    }
+
+    fn take_replay(&self, id: u64, name: &str, input: &Value) -> Option<JournaledCall> {
+        let mut replay = self.replay.borrow_mut();
+        let matches = replay
+            .get(&id)
+            .is_some_and(|saved| saved.name == name && &saved.input == input);
+        matches.then(|| replay.remove(&id)).flatten()
+    }
+
+    async fn save_call(&self, call: JournaledCall) -> Result<(), String> {
+        let (reply, waiter) = oneshot::channel();
+        self.sender
+            .send(JournalOp::SaveCall {
+                call: Arc::new(call),
+                reply,
+            })
+            .map_err(|_| "cell journal closed".to_owned())?;
+        waiter
+            .await
+            .map_err(|_| "cell journal dropped".to_owned())?
+    }
+
+    async fn finish(&self) {
+        let (reply, waiter) = oneshot::channel();
+        if self.sender.send(JournalOp::Finish { reply }).is_ok() {
+            let _ = waiter.await;
+        }
+    }
 }
 
 enum Update {
@@ -87,6 +277,7 @@ struct Dispatch {
     host: bool,
     id: u64,
     input: Value,
+    journal: Option<Arc<JournalTracker>>,
     name: String,
     started: Instant,
     tools: Arc<Toolset>,
@@ -97,10 +288,11 @@ struct Dispatch {
 pub fn select_host(
     workspace: Option<&str>,
     journals: Option<CellJournals>,
+    sink: Option<Arc<dyn CellJournalSink>>,
     host: bool,
 ) -> Arc<dyn CodeModeHost> {
     match (host, journals) {
-        (true, _) => Arc::new(HostCells::default()),
+        (true, _) => Arc::new(HostCells::with_sink(sink)),
         (false, Some(journals)) => Arc::new(super::cells::host(workspace).journals(journals)),
         (false, None) => Arc::new(super::cells::host(workspace)),
     }
@@ -110,9 +302,10 @@ pub fn select_host(
 pub fn select_host(
     _workspace: Option<&str>,
     _journals: Option<CellJournals>,
+    sink: Option<Arc<dyn CellJournalSink>>,
     _host: bool,
 ) -> Arc<dyn CodeModeHost> {
-    Arc::new(HostCells::default())
+    Arc::new(HostCells::with_sink(sink))
 }
 
 pub fn globals(shell: bool, aliases: &[&str]) -> String {
@@ -166,6 +359,15 @@ fn nanos(duration: Duration) -> u64 {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn unknown_outcome_output() -> ToolOutput {
+    ToolOutput::error(UNKNOWN_OUTCOME).with_structured_result(json!({
+        "error": UNKNOWN_OUTCOME,
+        "isError": true,
+        "outcome": "unknown",
+        "retryable": false,
+    }))
 }
 
 impl Toolset {
@@ -228,6 +430,32 @@ impl Toolset {
         }
     }
 
+    async fn recover_nested(
+        &self,
+        name: &str,
+        input: Value,
+        context: ToolContext<'_>,
+    ) -> Option<ToolOutput> {
+        let found = self.find(name);
+        let Some((here, hands)) = &self.hands else {
+            let (tool, definition) = found?;
+            let parsed = nested_tool_input(definition, name, input).ok()?;
+            return tool.recover(parsed, context)?.await;
+        };
+        let declared = found.is_some_and(|(_, definition)| declares_hand(definition));
+        match take_hand(declared, hands.auto(name), input) {
+            Ok((_, Some(hand))) if hand != here.as_ref() && !hands.here(&hand) => {
+                hands.recover(&hand, context).await
+            }
+            Ok((input, _)) => {
+                let (tool, definition) = found?;
+                let parsed = nested_tool_input(definition, name, input).ok()?;
+                tool.recover(parsed, context)?.await
+            }
+            Err(_) => None,
+        }
+    }
+
     async fn host(&self, name: &str, input: Value, context: ToolContext<'_>) -> ToolOutput {
         if name != COPY_HOST_TOOL {
             return self.nested(name, input, context).await;
@@ -274,6 +502,7 @@ async fn drive(
     cell: u64,
     tools: Arc<Toolset>,
     context: Arc<OwnedToolContext>,
+    journal: Option<Arc<JournalTracker>>,
     updates: UnboundedSender<Update>,
 ) {
     let started = nanocode_platform::now();
@@ -292,6 +521,7 @@ async fn drive(
             host: request.get("host") == Some(&Value::Bool(true)),
             id,
             input: request.remove("input").unwrap_or(Value::Null),
+            journal: journal.clone(),
             name,
             started,
             tools: Arc::clone(&tools),
@@ -310,11 +540,57 @@ async fn dispatch(work: Dispatch) {
     });
 
     let begun = nanocode_platform::now();
-    let context = work.context.as_context();
-    let mut output = match work.host {
-        true => work.tools.host(&work.name, work.input.clone(), context).await,
-        false => work.tools.nested(&work.name, work.input.clone(), context).await,
+    let replayed = work
+        .journal
+        .as_ref()
+        .and_then(|tracker| tracker.take_replay(work.id, &work.name, &work.input));
+
+    let mut output = match replayed {
+        Some(saved) => match saved.state {
+            JournaledCallState::Completed { encoded, success } => {
+                let value = serde_json::from_str::<Value>(&encoded)
+                    .unwrap_or_else(|_| Value::String(encoded.clone()));
+                let base = match success {
+                    true => ToolOutput::text(encoded),
+                    false => ToolOutput::error(encoded),
+                };
+                base.with_structured_result(value)
+            }
+            JournaledCallState::Running => {
+                let context = work.context.as_context();
+                let recovered = match work.host {
+                    true => None,
+                    false => {
+                        work.tools
+                            .recover_nested(&work.name, work.input.clone(), context)
+                            .await
+                    }
+                };
+                let result = recovered.unwrap_or_else(unknown_outcome_output);
+                if let Some(tracker) = &work.journal {
+                    let encoded = serde_json::to_string(&result.structured_result())
+                        .unwrap_or_else(|_| "\"\"".to_owned());
+                    let _ = tracker
+                        .save_call(JournaledCall {
+                            call_id: call_id.clone(),
+                            host: work.host,
+                            id: work.id,
+                            input: work.input.clone(),
+                            name: work.name.clone(),
+                            state: JournaledCallState::Completed {
+                                encoded,
+                                success: result.success,
+                            },
+                        })
+                        .await;
+                }
+                result
+            }
+            JournaledCallState::Queued => execute_and_journal(&work, &call_id).await,
+        },
+        None => execute_and_journal(&work, &call_id).await,
     };
+
     let duration_ns = nanos(nanocode_platform::elapsed(begun));
     let success = output.success;
     let value = output.take_structured_result();
@@ -339,6 +615,59 @@ async fn dispatch(work: Dispatch) {
         success,
     }));
     let _ = call(settle).await;
+}
+
+async fn execute_and_journal(work: &Dispatch, call_id: &str) -> ToolOutput {
+    if let Some(tracker) = &work.journal {
+        if let Err(error) = tracker
+            .save_call(JournaledCall {
+                call_id: call_id.to_owned(),
+                host: work.host,
+                id: work.id,
+                input: work.input.clone(),
+                name: work.name.clone(),
+                state: JournaledCallState::Running,
+            })
+            .await
+        {
+            let text = format!(
+                "This call to {} didn't run because its cell could not be recorded durably first: {error}",
+                work.name
+            );
+            return ToolOutput::error(text.clone()).with_structured_result(json!({
+                "code": UNRECORDED_CODE,
+                "error": text,
+                "isError": true,
+                "retryable": true,
+            }));
+        }
+    }
+
+    let context = work.context.as_context();
+    let output = match work.host {
+        true => work.tools.host(&work.name, work.input.clone(), context).await,
+        false => work.tools.nested(&work.name, work.input.clone(), context).await,
+    };
+
+    if let Some(tracker) = &work.journal {
+        let encoded = serde_json::to_string(&output.structured_result())
+            .unwrap_or_else(|_| "\"\"".to_owned());
+        let _ = tracker
+            .save_call(JournaledCall {
+                call_id: call_id.to_owned(),
+                host: work.host,
+                id: work.id,
+                input: work.input.clone(),
+                name: work.name.clone(),
+                state: JournaledCallState::Completed {
+                    encoded,
+                    success: output.success,
+                },
+            })
+            .await;
+    }
+
+    output
 }
 
 fn observe(
@@ -405,16 +734,18 @@ async fn settle(
             ..
         })
     );
-    LIVE.with_borrow_mut(|live| match running {
+    let finished_journal = LIVE.with_borrow_mut(|live| match running {
         true => {
             if let Some(entry) = live.get_mut(&cell) {
                 entry.receiver = Some(receiver);
             }
+            None
         }
-        false => {
-            live.remove(&cell);
-        }
+        false => live.remove(&cell).and_then(|entry| entry.journal),
     });
+    if let Some(tracker) = finished_journal {
+        tracker.finish().await;
+    }
     let report = report?;
 
     let status = match report.status {
@@ -468,6 +799,76 @@ fn wait_cell(arguments: &Value) -> Result<u64, CodeModeHostError> {
     })
 }
 
+impl HostCells {
+    async fn run_cell(
+        &self,
+        source: String,
+        context: Arc<OwnedToolContext>,
+        tools: Vec<Arc<dyn Tool>>,
+        observer: Option<&mut dyn CodeModeObserver>,
+        replay: Option<(u64, Vec<JournaledCall>)>,
+    ) -> Result<CodeModeExecution, CodeModeHostError> {
+        let toolset = Arc::new(Toolset::new(tools, Option::clone(&self.hands.get())));
+        let metadata = toolset.metadata();
+        let (cell, replay_calls) = match replay {
+            Some((cell_id, calls)) => {
+                NEXT.with(|next| {
+                    if next.get() < cell_id {
+                        next.set(cell_id);
+                    }
+                });
+                (cell_id, calls)
+            }
+            None => (
+                NEXT.with(|next| {
+                    let id = next.get() + 1;
+                    next.set(id);
+                    id
+                }),
+                Vec::new(),
+            ),
+        };
+        let journal = self.sink.as_ref().map(|sink| {
+            JournalTracker::start(
+                Arc::clone(sink),
+                context.session_id.clone(),
+                cell,
+                context.call_id.clone(),
+                source.clone(),
+                Arc::from(metadata.clone()),
+                replay_calls,
+            )
+        });
+        let subagent = super::subagent(&context.session_id).await;
+        let request = json!({
+            "call_id": context.call_id,
+            "cell": cell,
+            "op": "host_cell_exec",
+            "session_id": context.session_id,
+            "source": source,
+            "subagent": subagent,
+            "tools": metadata,
+            "yield_ms": millis(DEFAULT_YIELD),
+        });
+
+        let (sender, receiver) = unbounded_channel();
+        LIVE.with_borrow_mut(|live| {
+            live.insert(
+                cell,
+                Live {
+                    journal: journal.clone(),
+                    origin: context.call_id.clone(),
+                    receiver: None,
+                    session: context.session_id.clone(),
+                },
+            )
+        });
+        let origin = context.call_id.clone();
+        spawn(drive(cell, toolset, context, journal, sender));
+        settle(cell, origin, call(request), receiver, observer).await
+    }
+}
+
 impl CodeModeHost for HostCells {
     fn tool_mode(&self) -> EmbeddedToolMode {
         EmbeddedToolMode::CodeOnly
@@ -489,6 +890,23 @@ impl CodeModeHost for HostCells {
         Some(HandDescription::default())
     }
 
+    fn begin_turn(&self, session_id: &str) {
+        let Some(sink) = self.sink.clone() else {
+            return;
+        };
+        let session_id = session_id.to_owned();
+        spawn(async move {
+            let Ok(journals) = sink.load(&session_id).await else {
+                return;
+            };
+            for journal in journals {
+                if journal.finished {
+                    sink.forget(&session_id, journal.cell_id).await;
+                }
+            }
+        });
+    }
+
     fn execute<'a>(
         &'a self,
         source: &'a str,
@@ -506,6 +924,18 @@ impl CodeModeHost for HostCells {
         self.execute_with_local_tools(source, context, Vec::new(), Some(observer))
     }
 
+    fn adopt<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostFuture<'a, ()> {
+        let session_id = context.session_id().to_owned();
+        self.adopted.update(|adopted| {
+            adopted.insert(session_id.clone(), tools.clone());
+        });
+        Box::pin(async {})
+    }
+
     fn execute_with_local_tools<'a>(
         &'a self,
         source: &'a str,
@@ -513,40 +943,44 @@ impl CodeModeHost for HostCells {
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
-        let toolset = Arc::new(Toolset::new(tools, Option::clone(&self.hands.get())));
+        let source = source.to_owned();
         let context = Arc::new(OwnedToolContext::from_context(context));
         Box::pin(async move {
-            let cell = NEXT.with(|next| {
-                let id = next.get() + 1;
-                next.set(id);
-                id
-            });
-            let subagent = super::subagent(&context.session_id).await;
-            let request = json!({
-                "call_id": context.call_id,
-                "cell": cell,
-                "op": "host_cell_exec",
-                "session_id": context.session_id,
-                "source": source,
-                "subagent": subagent,
-                "tools": toolset.metadata(),
-                "yield_ms": millis(DEFAULT_YIELD),
-            });
+            let replay = self
+                .load_unfinished(&context.session_id, &context.call_id)
+                .await?
+                .map(|(cell_id, _, calls)| (cell_id, calls));
+            self.run_cell(source, context, tools, observer, replay).await
+        })
+    }
 
-            let (sender, receiver) = unbounded_channel();
-            LIVE.with_borrow_mut(|live| {
-                live.insert(
-                    cell,
-                    Live {
-                        origin: context.call_id.clone(),
-                        receiver: None,
-                        session: context.session_id.clone(),
-                    },
-                )
-            });
-            let origin = context.call_id.clone();
-            spawn(drive(cell, toolset, context, sender));
-            settle(cell, origin, call(request), receiver, observer).await
+    fn recover<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+        let tools = self
+            .adopted
+            .read(|adopted| adopted.get(context.session_id()).cloned())
+            .unwrap_or_default();
+        self.recover_with_local_tools(context, tools)
+    }
+
+    fn recover_with_local_tools<'a>(
+        &'a self,
+        context: ToolContext<'a>,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
+        let context = Arc::new(OwnedToolContext::from_context(context));
+        Box::pin(async move {
+            let Some((cell_id, script, calls)) = self
+                .load_unfinished(&context.session_id, &context.call_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            self.run_cell(script, context, tools, None, Some((cell_id, calls)))
+                .await
+                .map(Some)
         })
     }
 

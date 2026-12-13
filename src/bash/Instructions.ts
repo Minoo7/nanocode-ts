@@ -1,0 +1,11 @@
+const gitInstructions =
+  'To get a public GitHub repository, run `git clone https://github.com/OWNER/REPO [DIR]` (or `gh repo clone OWNER/REPO [DIR]`, with `-b REF` for a branch, tag or commit): it downloads a source snapshot of the current files without earlier history, and local git works on it and on `git init` repositories: status, add, rm, mv, commit (-m, -a, --amend), diff (--cached, --stat, between commits), log, show, branch, checkout/switch (-b), restore and reset (--hard); fetch, pull, push, merge, rebase and stash do not.'
+
+const githubFileInstructions =
+  'For single files, read `https://raw.githubusercontent.com/OWNER/REPO/REF/PATH` (REF may be HEAD), and for archives `https://codeload.github.com/OWNER/REPO/tar.gz/REF`, rather than api.github.com: this host may share its address with others, so the API can answer 403 rate limit exceeded.'
+
+const programInstructions =
+  "WebAssembly programs built for WASI (wasm32-wasi) run directly: `./prog ARGS`, `./prog.wasm ARGS`, `wasm prog.wasm ARGS` or `wasmtime prog.wasm ARGS`, with stdin, stdout, exit codes, the environment and the files under the working directory (up to 64 MiB, written back when the program exits). C and C++ compile to wasm32-wasip1 via `gcc`, `g++`, `cc`, `c++`, `clang`, and `clang++` (along with `ar`, `ranlib`, `nm`, `objdump`, `objcopy`, `strip`, `size`, `c++filt`, and `wasm-ld`), and WebAssembly text assembles with `wat2wasm prog.wat`. `wasm --invoke NAME FILE ARGS` calls one exported function and prints its result. `sqlite3` and `openssl` are built in. Python 3 runs on nanocode's Python (RustPython compiled to WebAssembly with compiled-in C extensions such as numpy, matplotlib, pyyaml, regex, msgpack, ujson, markupsafe and kiwisolver): `python3 script.py ARGS`, `python3 -c CODE`, `python3 -m MODULE` and stdin work on the workspace's files, and `pip install PKG` installs pure-Python (py3-none-any) wheels from PyPI into the workspace's site-packages; packages that need other compiled code don't install. Python has no network access (urllib, requests and sockets fail), so download files with curl first and read them from Python."
+
+export const instructions =
+  gitInstructions + ' ' + githubFileInstructions + ' ' + programInstructions

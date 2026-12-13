@@ -25,6 +25,7 @@
     "src/cloudflare/Relay.ts",
     "src/cloudflare/Sandbox.ts",
     "src/cloudflare/Slim.ts",
+    "src/cloudflare/Split.ts",
     "src/cloudflare/index.ts",
     "src/cloudflare/internal/**",
     "src/cloudflare/wasm.d.ts",

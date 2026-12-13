@@ -77,6 +77,7 @@ export class DurableObject {
     this.env = env
   }
 }
+export class RpcTarget {}
 export class WorkerEntrypoint {
   ctx
   env
@@ -371,7 +372,7 @@ export async function instantiate(_wasm, sql, options = {}) {
         if (runtimeRegistry.faults.failNextDriveRetry) {
           runtimeRegistry.faults.failNextDriveRetry = false
           inst.reusable = false
-          return { finished: false, retry: true, waiting: false }
+          return { finished: null, retry: true, waiting: false }
         }
         if (runtimeRegistry.faults.onBeforeTurnComplete) {
           await runtimeRegistry.faults.onBeforeTurnComplete({ id, requestId, scope: inst.scope })
@@ -400,7 +401,7 @@ export async function instantiate(_wasm, sql, options = {}) {
           options.published?.([evt], [evt.event.length])
           options.live?.([evt])
           inst.memoryBytes += runtimeRegistry.faults.memoryGrowthPerTurn
-          return { finished: true, retry: false, waiting: false }
+          return { finished: { report: { request_id: requestId, status: 'completed', ok: { message: output } } }, retry: false, waiting: false }
         }
         await sql.transaction(
           'store',
@@ -420,7 +421,7 @@ export async function instantiate(_wasm, sql, options = {}) {
           runtimeRegistry.faults.flipReusableFalseAfterDrive = false
           inst.reusable = false
         }
-        return { finished: true, retry: false, waiting: false }
+        return { finished: { report: { request_id: requestId, status: 'completed', ok: { message: output } } }, retry: false, waiting: false }
       } finally {
         inst.activeDrives--
       }

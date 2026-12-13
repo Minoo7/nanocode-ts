@@ -325,7 +325,7 @@ pub async fn open_hand(opening: Opening) -> Result<Value, String> {
             .map(|tool| Arc::new(tool) as Arc<dyn Tool>),
     );
     let host = Host {
-        cells: host_cells::select_host(workspace.as_deref(), None, false),
+        cells: host_cells::select_host(workspace.as_deref(), None, None, false),
         name: name.clone().unwrap_or_default(),
         own,
         workspace,
