@@ -1,3 +1,4 @@
+import fullWasm from 'nanocode-ts/nanocode_wasm.wasm'
 import * as Remote from '../src/Remote.ts'
 import * as App from '../src/cloudflare/internal/AppEntry.ts'
 import * as Forward from '../src/cloudflare/Forward.ts'
@@ -619,6 +620,7 @@ export const nanocode = App.create<Env>({
 })
 
 export const handOnly = App.create<Env>({
+  module: fullWasm,
   authenticate: (request, env) =>
     Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
   egress: (env) =>

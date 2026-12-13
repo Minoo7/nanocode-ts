@@ -392,6 +392,7 @@ type RunnerRef<E extends App.Env> = {
   childSpecs: Map<string, Contracts.ChildOpen>
   // The turn a drive is running, so cancelling a turn queued behind it does not abort the drive.
   current?: string | undefined
+  driving?: boolean | undefined
   descriptor: App.SessionDescriptor
   env: E
   epoch: number
@@ -2378,26 +2379,27 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const targetVersion = ref.handVersion
         const listed = await ref.stub.handList({ scope })
         const previous = new Map(ref.attachedHands.map((entry) => [entry.connection, entry]))
-        const currentByHand = new Map(listed.hands.map((entry) => [entry.hand, entry]))
-        ref.attachedHands = listed.hands
+        const previousByHand = new Map(ref.attachedHands.map((entry) => [entry.hand, entry]))
+        const nextAttached = new Map(previous)
+        let deferred = false
         ref.handVersion = Math.max(ref.handVersion, listed.version)
-        ref.syncedHandVersion = Math.max(targetVersion, listed.version)
-        // Attach replacements before detaching superseded connections so named hands
-        // never disappear from the runtime executor table mid-reconnect. Keep a
-        // disconnected hand's slot registered while no replacement exists yet so
-        // tool calls enter the DO's waitForHand reconnect window instead of failing
-        // immediately in WASM with "hand ... is not connected; nothing was dispatched".
         for (const entry of listed.hands) {
-          if (!previous.has(entry.connection)) {
-            await runtime.attach(entry.hand, entry.connection).catch(() => undefined)
+          if (previous.has(entry.connection)) continue
+          const existing = previousByHand.get(entry.hand)
+          if (existing && ref.driving) {
+            deferred = true
+            continue
+          }
+          await runtime.attach(entry.hand, entry.connection).catch(() => undefined)
+          nextAttached.set(entry.connection, entry)
+          if (existing && existing.connection !== entry.connection) {
+            await runtime.detach(existing.connection).catch(() => undefined)
+            nextAttached.delete(existing.connection)
           }
         }
-        for (const [connection, old] of previous) {
-          const replacement = currentByHand.get(old.hand)
-          if (replacement && replacement.connection !== connection) {
-            await runtime.detach(connection).catch(() => undefined)
-          }
-        }
+        ref.attachedHands = [...nextAttached.values()]
+        if (deferred) break
+        ref.syncedHandVersion = Math.max(targetVersion, listed.version)
       }
     })()
     ref.handSync = run
@@ -2772,6 +2774,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
         await syncHands(runtime, ref, scope)
         let driven: Contracts.Driven
+        ref.driving = true
         const driveCall = runtime.drive(activeId)
         let activeCalls = readingPromises.get(runtime)
         if (!activeCalls) {
@@ -2805,6 +2808,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             return report
           }
           throw error
+        } finally {
+          ref.driving = false
         }
         if (zeroOutputAborted) {
           const report = await failTurnCleanly({

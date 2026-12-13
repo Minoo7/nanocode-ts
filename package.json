@@ -129,6 +129,10 @@
       "types": "./dist/machines/cloudflare/Env.d.ts",
       "default": "./dist/machines/cloudflare/Env.js"
     },
+    "./machines/cloudflare/client": {
+      "types": "./dist/machines/cloudflare/Client.d.ts",
+      "default": "./dist/machines/cloudflare/Client.js"
+    },
     "./machines/cloudflare/wallets": {
       "types": "./dist/machines/cloudflare/Wallets.d.ts",
       "default": "./dist/machines/cloudflare/Wallets.js"

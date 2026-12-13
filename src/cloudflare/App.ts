@@ -1402,10 +1402,10 @@ export function compose<E extends Env>(
       )
         return { kind: 'result', value: null }
       if (request.request.op === 'remote_close') {
-        const existing = this.resolveHand(request.scope, request.connection)
-        if (!existing) return { error: 'hand is not connected', kind: 'refused' }
+        const exact = this.connections.get(request.connection)
+        if (!exact) return { kind: 'result', value: null }
         try {
-          const value = await existing.entry.executor.execute(request.request, request.id)
+          const value = await exact.executor.execute(request.request, request.id)
           return { kind: 'result', value }
         } catch (error) {
           return { error: error instanceof Error ? error.message : String(error), kind: 'refused' }
