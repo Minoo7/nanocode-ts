@@ -273,9 +273,11 @@ const gateSql = {
   format: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
   head: 'SELECT CAST(coalesce(g.root, m.root) AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), substr(g.body, CAST(?3 AS INTEGER)), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)',
   key: 'SELECT CAST(session AS TEXT) FROM mws_root WHERE id = ?1',
-  live: 'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
+  live: 'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body, g.chunks FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
   liveBytes:
-    'SELECT COALESCE(SUM(length(g.body)), 0) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER)',
+    'SELECT COALESCE(SUM(length(g.body) + coalesce(length(g.chunks), 0)), 0) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER)',
+  spillPresent:
+    "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_spill'",
   page: 'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER)',
   pageBytes:
     'SELECT COALESCE(SUM(length(body)), 0) FROM (SELECT body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER))',
@@ -500,6 +502,7 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
       [gateSql.template, latin1(snapshot)],
       [gateSql.head, key, gateSpan, gateTail],
       [gateSql.live, key, gateSpan, latin1(snapshot)],
+      [gateSql.spillPresent],
     ]
     const opened = pushBounded(open, [gateSql.liveBytes, key, gateSpan, latin1(snapshot)])
     if (opened?.[0]?.length) {

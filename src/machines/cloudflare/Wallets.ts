@@ -1,19 +1,21 @@
 import { DurableObject } from 'cloudflare:workers'
-import * as GitHub from '../../bash/GitHub.ts'
-import type * as App from '../../cloudflare/App.ts'
 import {
   create as createAccount,
   type Account,
   envelope,
   json,
   type KeyRecord,
+  rpc,
   type Store,
+  verify,
+  type VerifyBody,
+  type VerifyKeyResult,
 } from '../Account.ts'
 import * as Mcp from '../Mcp.ts'
-import * as Payment from '../Payment.ts'
-import * as Egress from './Egress.ts'
-import * as Env from './Env.ts'
-import * as Keys from './internal/Keys.ts'
+import type * as Payment from '../Payment.ts'
+import * as Client from './Client.ts'
+import type * as Env from './Env.ts'
+import type * as Keys from './internal/Keys.ts'
 
 function kvStore(kv: SyncKvStorage): Store {
   return {
@@ -56,6 +58,13 @@ export class Wallet extends DurableObject<Env.Env> {
   }
   authenticate(hash: string) {
     return this.core().authenticate(hash)
+  }
+  async verifyKey(body: VerifyBody): Promise<VerifyKeyResult> {
+    const verified = await verify(body, this.env.TEMPO_RPC ?? rpc)
+    if (verified instanceof Response) {
+      return { body: await verified.text(), ok: false, status: verified.status }
+    }
+    return { ok: true, value: verified }
   }
   status() {
     return this.core().status()
@@ -124,48 +133,24 @@ export declare namespace subclass {
 }
 
 export function create<E extends Env.Env>(options: create.Options<E>) {
-  const { deposit, servers } = Payment.resolve({ inference: 'apiKey', ...options.payment })
-  const scripts = options.scripts ?? false
-  const handlers = Keys.handlers<E>(options.account)
-  const nanocode: Pick<App.create.Options<E>, 'codeMode' | 'mcp'> = {
-    ...(scripts
-      ? {
-          codeMode: {
-            fetch: (authority: App.SessionAuthority, env: E) =>
-              Env.paying(env, { account: authority.account_id }),
-          },
-        }
-      : { codeMode: { fetch: () => GitHub.archives() } }),
-    ...(servers.length
-      ? {
-          mcp: {
-            servers: [...servers],
-            fetch: (authority: App.SessionAuthority, env: E) =>
-              Env.paying(env, { account: authority.account_id }),
-          },
-        }
-      : {}),
-  }
-
-  async function fetch(request: Request, env: E): Promise<Response | undefined> {
-    const { pathname } = new URL(request.url)
-    return Keys.relay(request, pathname) ?? Keys.routes(handlers, request, env, pathname)
-  }
-
-  function egress(fallback: (env: E) => App.PrivateBinding): (env: E) => App.PrivateBinding {
-    return (env) => ({
-      fetch: (request) =>
-        Egress.paid(request) ? Egress.create(env).fetch(request) : fallback(env).fetch(request),
-    })
-  }
-
+  const client = Client.create<E>({
+    account: options.account,
+    ...(options.payment ? { payment: options.payment } : {}),
+    ...(options.scripts !== undefined ? { scripts: options.scripts } : {}),
+  })
   return {
-    Wallet: subclass<E>({ deposit, kv: options.kv, scripts, servers, sponsor: options.sponsor }),
-    egress,
-    fetch,
-    nanocode,
-    servers,
-    scripts,
+    Wallet: subclass<E>({
+      deposit: client.deposit,
+      kv: options.kv,
+      scripts: client.scripts,
+      servers: client.servers,
+      sponsor: options.sponsor,
+    }),
+    egress: client.egress,
+    fetch: client.fetch,
+    nanocode: client.nanocode,
+    servers: client.servers,
+    scripts: client.scripts,
   }
 }
 

@@ -1,5 +1,5 @@
 import type * as App from '../../cloudflare/App.ts'
-import { json } from '../Account.ts'
+import { json } from '../internal/AccountLite.ts'
 import * as Tempo from '../Tempo.ts'
 import * as Env from './Env.ts'
 

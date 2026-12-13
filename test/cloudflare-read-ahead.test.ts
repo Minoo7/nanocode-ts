@@ -147,7 +147,7 @@ test('readAhead skips oversized live gate blobs when they exceed maxBytes', () =
         if (sql.includes('nanocode_formats')) return [['1']]
         if (sql.includes('sqlite_master')) return [['1']]
         if (sql.includes('FROM mws_root WHERE id')) return [['42']]
-        if (sql.includes('COALESCE(SUM(length(g.body)), 0)')) return [[8192]]
+        if (sql.includes('COALESCE(SUM(length(g.body)')) return [[8192]]
         if (sql.includes('COALESCE(SUM(length(body)), 0)')) return [[8192]]
         if (sql.includes('FROM mws_gate')) return [['1', bigBody]]
         if (sql.includes('FROM mws_template')) return []

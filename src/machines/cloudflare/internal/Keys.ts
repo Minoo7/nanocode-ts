@@ -1,5 +1,7 @@
-import { device, type Holder, keys } from '../../Account.ts'
+import { device, type Holder, keys, type VerifyBody } from '../../internal/AccountLite.ts'
 import * as Env from '../Env.ts'
+
+const addressPattern = /^0x[0-9a-fA-F]{40}$/
 
 export type Account<E> = (
   request: Request,
@@ -13,6 +15,18 @@ export function handlers<E extends Env.Env>(account?: Account<E>) {
     extra: async (owner, env) => ({
       secrets: await Env.wallet(env, { account: owner }).secretNames(),
     }),
+    verify: async (body: VerifyBody, env: E) => {
+      const owner =
+        typeof body?.address === 'string' && addressPattern.test(body.address)
+          ? body.address
+          : 'verify'
+      const result = await Env.wallet(env, { account: owner }).verifyKey(body)
+      if (result.ok) return result.value
+      return new Response(result.body, {
+        headers: { 'cache-control': 'no-store', 'content-type': 'application/json' },
+        status: result.status,
+      })
+    },
     ...(account ? { account } : {}),
   })
 }

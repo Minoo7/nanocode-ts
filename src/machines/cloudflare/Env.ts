@@ -1,6 +1,6 @@
 import type * as App from '../../cloudflare/App.ts'
 import * as Egress from '../../internal/Egress.ts'
-import { forward } from '../Account.ts'
+import { forward } from '../internal/AccountLite.ts'
 import * as Mcp from '../Mcp.ts'
 import type { Wallet } from './Wallets.ts'
 

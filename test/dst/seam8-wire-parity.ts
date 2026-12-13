@@ -129,8 +129,9 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
     'WorkerTransport must mark transient host network/DO/container errors retryable and reconnectable',
   )
   assert.ok(
-    wasmSrc.includes('Model::Sol62 | Model::Sol | Model::Terra => 500_000'),
-    'WASM model catalog must expose 500_000 default context window for Sol models',
+    wasmSrc.includes('.default_context_window_tokens()') &&
+      wasmSrc.includes('.min(model.max_context_window_tokens())'),
+    'WASM model catalog must derive context window from model default and max context window tokens',
   )
   const appRunnerSrc = Fs.readFileSync(
     Path.join(repoRoot, 'src', 'cloudflare', 'internal', 'AppRunner.ts'),
