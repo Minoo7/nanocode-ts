@@ -55,6 +55,7 @@ export type ReadMeta = {
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   pending_turns: Lease.PendingTurn[]
+  recent_events?: Contracts.LogPage | undefined
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
@@ -138,6 +139,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
   readOpen(request: {
+    events?: { after: number; limit: number; max_bytes: number } | undefined
     request_id?: string | undefined
     scope: string
     skip_read_ahead?: boolean | undefined
@@ -3378,6 +3380,28 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     try {
+      const specProvider = (
+        typeof input.provider === 'string' ? input.provider : descriptor.provider
+      ) as Contracts.ModelProvider | undefined
+      const specModel = typeof input.model === 'string' ? input.model : descriptor.model
+      const specPayer = (typeof input.payer === 'string' ? input.payer : descriptor.payer) as
+        | Contracts.Payer
+        | undefined
+      const specDescriptor =
+        subscribes && !existing ? ({ ...descriptor } as App.SessionDescriptor) : undefined
+      const specSub = specDescriptor
+        ? resolveSubscription(
+            specDescriptor,
+            specProvider ?? 'claude',
+            specModel,
+            specPayer,
+            env,
+            started,
+          ).then(
+            () => true,
+            () => false,
+          )
+        : undefined
       const begun = Lease.alive(
         await stub.begin({
           ...(acquireOptions.active ? { active: true } : {}),
@@ -3445,14 +3469,26 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor.project_instructions =
         (effectiveInput.project_instructions as string | undefined) || undefined
 
-      await resolveSubscription(
-        descriptor,
-        descriptor.provider ?? 'claude',
-        descriptor.model,
-        descriptor.payer,
-        env,
-        started,
-      )
+      const matchedSpec =
+        specSub !== undefined &&
+        specDescriptor !== undefined &&
+        (descriptor.provider ?? 'claude') === (specProvider ?? 'claude') &&
+        descriptor.model === specModel &&
+        descriptor.payer === specPayer &&
+        (await specSub)
+      if (matchedSpec && specDescriptor) {
+        descriptor.subscription = specDescriptor.subscription
+        descriptor.codex_subscription = specDescriptor.codex_subscription
+      } else {
+        await resolveSubscription(
+          descriptor,
+          descriptor.provider ?? 'claude',
+          descriptor.model,
+          descriptor.payer,
+          env,
+          started,
+        )
+      }
       if (
         !subscribes &&
         Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
@@ -3700,7 +3736,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           workspaceEmpty: begun.workspace_empty,
           workspaceInstructions: begun.workspace_instructions,
         })
-      const runtime = await open()
+      void openControl()
+        .connect()
+        .catch(() => undefined)
+      const runtime = await open().catch((error: unknown) => {
+        ref.control?.close()
+        throw error
+      })
       let sessionRef: WarmSession<E> | undefined
       const isolateId = IsolateMemory.register(
         {
@@ -5289,11 +5331,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return next
         })
       } else {
-        const meta = Lease.alive(await stub.readOpen({ scope }))
+        const meta = Lease.alive(
+          await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
+        )
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
-        if (!meta.has_gates) {
+        if (
+          meta.recent_events !== undefined &&
+          !(after > 0 && codexCalls && hasZeroUsageModelCall(meta.recent_events.events))
+        ) {
+          page = meta.recent_events
+        } else if (!meta.has_gates) {
           page = { events: [], has_more: false, next_cursor: after }
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
