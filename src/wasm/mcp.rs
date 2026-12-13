@@ -1,9 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use nanocode::{
-    http::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin},
-    tools::mcp::{Mcp, McpServer, PreparedMcpTool},
-};
+use nanocode::tools::mcp::{Mcp, McpServer, PreparedMcpTool};
+use nanocode_http::layer::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin};
 use serde::Deserialize;
 
 use super::transport::WorkerTransport;

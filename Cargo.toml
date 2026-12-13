@@ -61,6 +61,11 @@ front = [
     "codex",
     "subagents-lite",
 ]
+front-claude = [
+    "agents",
+    "code-mode",
+    "subagents-lite",
+]
 full = [
     "front",
     "antigravity",
