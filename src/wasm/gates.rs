@@ -214,17 +214,17 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     Ok(opened)
 }
 
-#[cfg(feature = "code-mode")]
+#[cfg(feature = "full")]
 async fn log_store() -> Result<SharedGates, StoreError> {
     Ok(Arc::new(
         SqlGates::log(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?,
     ))
 }
 
-#[cfg(not(feature = "code-mode"))]
+#[cfg(not(feature = "full"))]
 async fn log_store() -> Result<SharedGates, StoreError> {
     Err(StoreError::Backend(
-        "nanocode_wasm_gates.wasm opens gate sessions only on a sole_writer or sharded host; \
+        "this module opens gate sessions only on a sole_writer or sharded host; \
          open a Postgres gate session with nanocode_wasm.wasm"
             .to_owned(),
     ))
@@ -296,9 +296,19 @@ impl Gates {
         Arc::clone(&self.facts) as Arc<dyn EffectGate>
     }
 
+    #[cfg(not(nanocode_codex_only))]
     pub fn session_store(&self) -> Result<SessionStore, String> {
         nanocode::session_store(GateStateStore::new(Arc::clone(&self.facts)))
             .map_err(|error| error.to_string())
+    }
+
+    #[cfg(nanocode_codex_only)]
+    pub fn session_store(&self) -> Result<SessionStore, String> {
+        let store = SessionStore::new(GateStateStore::new(Arc::clone(&self.facts)))
+            .map_err(|error| error.to_string())?;
+        <nanocode::CodexDefaults as nanocode::CheckpointFormats>::register_formats(&store)
+            .map_err(|error| error.to_string())?;
+        Ok(store)
     }
 
     pub async fn open(&self, session_id: &str) -> Result<(), StoreError> {

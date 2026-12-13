@@ -12,6 +12,7 @@
   "exclude": [
     "src/cloudflare/App.ts",
     "src/cloudflare/Claude.ts",
+    "src/cloudflare/Codex.ts",
     "src/cloudflare/Forward.ts",
     "src/cloudflare/Front.ts",
     "src/cloudflare/Gates.ts",

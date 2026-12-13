@@ -25,7 +25,9 @@ const nightly = (() => {
 })();
 const toolchainArgs = nightly ? ["+nightly"] : [];
 const buildStdArgs = nightly ? ["-Z", "build-std=std,panic_abort", "-Z", "build-std-features=optimize_for_size"] : [];
-const nightlyFlags = nightly ? ["-Z unstable-options", "-C panic=immediate-abort"] : [];
+const nightlyFlags = nightly
+  ? ["-Z unstable-options", "-C panic=immediate-abort", "-Z location-detail=none"]
+  : [];
 const sysroot = nightly ?? spawnSync("rustc", ["--print", "sysroot"], { encoding: "utf8" }).stdout.trim();
 console.log("wasm Rust toolchain: " + (nightly ? "nightly (build-std + panic=immediate-abort)" : "default"));
 const remap = [[resolve("."), "/nanocode-ts"], [resolve("../nanocodex"), "/nanocodex"], [process.env.CARGO_HOME || join(homedir(), ".cargo"), "/cargo"], [sysroot, "/rust"]]
@@ -176,6 +178,15 @@ const claudeBytes = readFileSync("target/claude/wasm32-unknown-unknown/front/nan
 let previousClaude;
 try { previousClaude = readFileSync("dist/nanocode_wasm_claude.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousClaude?.equals(claudeBytes)) writeFileSync("dist/nanocode_wasm_claude.wasm", claudeBytes);
+
+const codex = spawnSync("cargo", [...toolchainArgs, "rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "front", "--no-default-features", "--features", "front-codex", "--target-dir", "target/codex", ...buildStdArgs], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_codex_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
+if (codex.error) throw codex.error;
+if (codex.status !== 0) process.exit(codex.status ?? 1);
+optimize("target/codex/wasm32-unknown-unknown/front/nanocode_wasm.wasm", "target/codex/wasm32-unknown-unknown/front/nanocode_wasm_codex.opt.wasm", convergeFlags);
+const codexBytes = readFileSync("target/codex/wasm32-unknown-unknown/front/nanocode_wasm_codex.opt.wasm");
+let previousCodex;
+try { previousCodex = readFileSync("dist/nanocode_wasm_codex.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+if (!previousCodex?.equals(codexBytes)) writeFileSync("dist/nanocode_wasm_codex.wasm", codexBytes);
 
 const gates = spawnSync("cargo", [...toolchainArgs, "rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "gates", "--no-default-features", "--features", "agents", "--target-dir", "target/gates", ...buildStdArgs], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
 if (gates.error) throw gates.error;

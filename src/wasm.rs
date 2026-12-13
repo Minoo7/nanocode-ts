@@ -47,13 +47,15 @@ use nanocode::{
     AgentId, SubagentControl,
     durability::{BranchCursor, BranchExport, BranchPage},
 };
+#[cfg(not(nanocode_codex_only))]
 use nanocode::{
-    ClaudeClient, ClaudeHarness, ClaudeModel, HarnessFamily, ModelInfo, ModelSelection,
-    ModelTransport, Nanocode, NanocodeError, PromptRejection, ServiceTier, SteerReceiptStatus,
-    Thinking, Tools,
+    ClaudeClient, ClaudeHarness, ClaudeModel, HarnessFamily, Nanocode, claude::ClaudeEnvironment,
+};
+use nanocode::{
+    ModelInfo, ModelSelection, ModelTransport, NanocodeError, PromptRejection,
+    ServiceTier, SteerReceiptStatus, Thinking, Tools,
     agent::input::UserInput,
     backend::Prompt,
-    claude::ClaudeEnvironment,
     durability::{InitialSettings, SessionRecord, SessionStore},
     hedge::{HedgePolicy, Hedging},
     session_host::{
@@ -84,9 +86,11 @@ use serde_json::{Map, Value, json, value::RawValue};
 enum Provider {
     #[cfg(feature = "antigravity")]
     Antigravity,
+    #[cfg(not(nanocode_codex_only))]
     #[default]
     Claude,
     #[cfg(feature = "codex")]
+    #[cfg_attr(nanocode_codex_only, default)]
     Codex,
     #[cfg(feature = "pi")]
     Pi,
@@ -179,6 +183,7 @@ impl CodexOptions {
     }
 }
 
+#[cfg(not(nanocode_codex_only))]
 #[derive(Clone, Copy)]
 struct FinishLevers {
     async_tool_yield: Option<Duration>,
@@ -243,6 +248,7 @@ impl Provider {
             Self::Antigravity => nanocode::antigravity::AntigravityHarness::selection(
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
+            #[cfg(not(nanocode_codex_only))]
             Self::Claude => ModelSelection::Claude(ClaudeModel::Opus55),
             #[cfg(feature = "codex")]
             Self::Codex => ModelSelection::Codex(Model::Sol),
@@ -255,6 +261,7 @@ impl Provider {
         let selection = match self {
             #[cfg(feature = "antigravity")]
             Self::Antigravity => nanocode::antigravity::AntigravityHarness::selection(model),
+            #[cfg(not(nanocode_codex_only))]
             Self::Claude => model.parse::<ClaudeModel>().map_or_else(
                 |_| ModelSelection::new(HarnessFamily::Claude, model),
                 ModelSelection::Claude,
@@ -324,6 +331,13 @@ struct Providers {
     codex: Option<Endpoint>,
 }
 
+#[cfg_attr(
+    nanocode_codex_only,
+    expect(
+        dead_code,
+        reason = "a Codex-only module parses every configuration field and reads only its own"
+    )
+)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
@@ -508,6 +522,7 @@ struct AttachedHand {
     hand: String,
 }
 
+#[cfg(not(nanocode_codex_only))]
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Escalate {
@@ -518,6 +533,7 @@ struct Escalate {
     tool_errors: Option<std::num::NonZeroU32>,
 }
 
+#[cfg(not(nanocode_codex_only))]
 impl Escalate {
     fn escalation(self) -> Result<nanocode::claude::Escalation, Opening> {
         let trigger = match (self.context_tokens, self.tool_errors) {
@@ -608,6 +624,7 @@ impl Environment {
         environment
     }
 
+    #[cfg(not(nanocode_codex_only))]
     fn claude(&self) -> ClaudeEnvironment {
         let mut environment = ClaudeEnvironment::new();
         if let Some(cwd) = &self.cwd {
@@ -664,6 +681,7 @@ impl Configuration {
         };
         let Providers { claude, codex } = parse_raw_or_default(self.providers.take())?;
         match self.provider {
+            #[cfg(not(nanocode_codex_only))]
             Provider::Claude if claude.is_some() => {
                 Err("providers.claude names the session's own provider, which the top-level fields configure".into())
             }
@@ -671,6 +689,7 @@ impl Configuration {
             Provider::Codex if codex.is_some() => {
                 Err("providers.codex names the session's own provider, which the top-level fields configure".into())
             }
+            #[cfg(not(nanocode_codex_only))]
             Provider::Claude => Ok((Some(root), codex, None, None)),
             #[cfg(feature = "codex")]
             Provider::Codex => Ok((claude, Some(root), None, None)),
@@ -910,6 +929,8 @@ impl WorkspaceToolSelection {
     const fn get(&self, provider: Provider) -> Option<WorkspaceTools> {
         match (self, provider) {
             (Self::All(tools), _) => Some(*tools),
+            #[cfg(not(nanocode_codex_only))]
+            #[cfg(not(nanocode_codex_only))]
             (Self::Providers { claude, .. }, Provider::Claude) => *claude,
             #[cfg(feature = "codex")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
@@ -943,6 +964,7 @@ impl WebSearch {
     const fn enabled(&self, provider: Provider) -> bool {
         match (self, provider) {
             (Self::All(enabled), _) => *enabled,
+            #[cfg(not(nanocode_codex_only))]
             (Self::Providers { claude, .. }, Provider::Claude) => *claude,
             #[cfg(feature = "codex")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
@@ -1067,6 +1089,7 @@ fn described(record: &TurnRecord) -> Result<Value, String> {
     }))
 }
 
+#[cfg(not(nanocode_codex_only))]
 fn is_openai_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let lower = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1089,6 +1112,7 @@ fn is_anthropic_model(model: &str) -> bool {
         || lower.starts_with("mythos")
 }
 
+#[cfg(not(nanocode_codex_only))]
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one session setting of the Claude harness"
@@ -1504,6 +1528,7 @@ fn build_workspace_tools(
     family: Provider,
 ) -> Result<Tools, Opening> {
     match (selection, family) {
+        #[cfg(not(nanocode_codex_only))]
         (WorkspaceTools::All, Provider::Claude) => nanocode::claude::host_tools(
             root.into(),
             Arc::new(workspace::HostFiles),
@@ -1530,6 +1555,7 @@ fn build_workspace_tools(
             Arc::new(workspace::HostFiles),
             Arc::new(workspace::HostShell),
         ),
+        #[cfg(not(nanocode_codex_only))]
         (WorkspaceTools::Files, Provider::Claude) => {
             nanocode::claude::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
         }
@@ -1722,7 +1748,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 });
         }
     }
+    #[cfg(not(nanocode_codex_only))]
     let environment = resolve(environment)?;
+    #[cfg(nanocode_codex_only)]
+    let _ = resolve(environment)?;
     let (claude, codex, antigravity, pi_endpoint) = config.endpoints().map_err(configuration)?;
     #[cfg(not(feature = "code-mode"))]
     if codex.is_some() || antigravity.is_some() || pi_endpoint.is_some() || code_mode {
@@ -1744,6 +1773,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if pi_endpoint.is_some() {
         return Err(configuration("this module was built without the pi provider"));
     }
+    #[cfg(nanocode_codex_only)]
+    if claude.is_some() {
+        return Err(configuration("this module was built without the claude provider"));
+    }
     #[cfg(feature = "antigravity")]
     let antigravity = antigravity
         .map(|endpoint| {
@@ -1754,13 +1787,16 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .transpose()?;
     let hedge: Hedge = parse_raw_or_default(config.hedge.take()).map_err(configuration)?;
     let hedging = hedging(&hedge)?;
+    let deadline: Option<Deadline> =
+        parse_raw_opt(config.deadline.take()).map_err(configuration)?;
+    #[cfg(not(nanocode_codex_only))]
     let claude_search_tokens = claude.as_ref().map(|endpoint| endpoint.max_tokens);
+    #[cfg(not(nanocode_codex_only))]
     let escalation = parse_raw_opt::<Escalate>(config.escalate.take())
         .map_err(configuration)?
         .map(Escalate::escalation)
         .transpose()?;
-    let deadline: Option<Deadline> =
-        parse_raw_opt(config.deadline.take()).map_err(configuration)?;
+    #[cfg(not(nanocode_codex_only))]
     let claude_model = match config.provider {
         Provider::Claude => model.as_str(),
         #[cfg(feature = "codex")]
@@ -1770,6 +1806,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         #[cfg(feature = "pi")]
         Provider::Pi => ClaudeModel::Opus55.as_str(),
     };
+    #[cfg(not(nanocode_codex_only))]
     let claude = claude.map(|endpoint| {
         let (harness, client) = claude_harness(
             endpoint,
@@ -1859,6 +1896,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         Some(endpoint) => {
             let default = match config.provider {
                 Provider::Codex => model.as_codex(),
+                #[cfg(not(nanocode_codex_only))]
                 Provider::Claude => Some(Model::Sol),
                 #[cfg(feature = "antigravity")]
                 Provider::Antigravity => Some(Model::Sol),
@@ -1923,6 +1961,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             "this module runs Claude gate-log sessions without MCP servers",
         ));
     }
+    #[cfg(not(nanocode_codex_only))]
     let claude_client = claude.as_ref().map(|(_, client)| client.clone());
     let host_tool = |name: &str| {
         config
@@ -1959,6 +1998,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if config.log_query {
         return Err(configuration("this module was built without log_query"));
     }
+    #[cfg(not(nanocode_codex_only))]
     let claude_is_openai =
         matches!(config.provider, Provider::Claude) && is_openai_model(model.as_str());
     #[cfg(feature = "codex")]
@@ -1973,6 +2013,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         parse_raw_or_default(config.web_search.take()).map_err(configuration)?;
     let search = |family: Provider| -> Option<Arc<dyn Tool>> {
         let replaced = match family {
+            #[cfg(not(nanocode_codex_only))]
             Provider::Claude => host_search[0] || claude_is_openai,
             #[cfg(feature = "codex")]
             Provider::Codex => host_search[1] || codex_hosted_search || codex_is_anthropic,
@@ -1985,6 +2026,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             return None;
         }
         match family {
+            #[cfg(not(nanocode_codex_only))]
             Provider::Claude => claude_client.as_ref().map(|client| {
                 Arc::new(nanocode::claude::web_search_tool(
                     client.clone(),
@@ -2074,7 +2116,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                             let is_pi = matches!(family, Provider::Pi);
                             #[cfg(not(feature = "pi"))]
                             let is_pi = false;
-                            is_pi || (claude_direct && matches!(family, Provider::Claude))
+                            #[cfg(not(nanocode_codex_only))]
+                            let is_claude_direct =
+                                claude_direct && matches!(family, Provider::Claude);
+                            #[cfg(nanocode_codex_only)]
+                            let is_claude_direct = false;
+                            is_pi || is_claude_direct
                         })
                     })
                     .chain(shared.iter())
@@ -2112,6 +2159,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
          family: Provider,
          extract: &dyn Fn(Vec<String>) -> Option<Arc<dyn nanocode::gates::Extract>>| {
             let own = match (family, config.provider) {
+                #[cfg(not(nanocode_codex_only))]
                 (Provider::Claude, Provider::Claude) => true,
                 #[cfg(feature = "codex")]
                 (Provider::Codex, Provider::Codex) => true,
@@ -2119,7 +2167,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 (Provider::Antigravity, Provider::Antigravity) => true,
                 #[cfg(feature = "pi")]
                 (Provider::Pi, Provider::Pi) => true,
-                #[cfg(any(feature = "codex", feature = "antigravity", feature = "pi"))]
+                #[cfg(all(not(nanocode_codex_only), any(feature = "codex", feature = "antigravity", feature = "pi")))]
                 _ => false,
             };
             if own {
@@ -2150,7 +2198,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .build()
             .map_err(configuration)
         };
+    #[cfg(not(nanocode_codex_only))]
     let mut builder = Nanocode::builder();
+    #[cfg(nanocode_codex_only)]
+    let mut builder = nanocode::Runtime::<nanocode::CodexDefaults>::builder();
     if BLOB_THRESHOLD.get().is_some() {
         builder = builder.images(
             nanocode::ImageHistory::default().with_blob_store(Arc::new(store::WorkerBlobs)),
@@ -2232,6 +2283,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         )?;
         builder = builder.pi(harness.tools(tools));
     }
+    #[cfg(not(nanocode_codex_only))]
     if let Some((harness, _)) = claude {
         builder = builder.claude(harness.tools(gated(
             selected(Provider::Claude)?,
@@ -2372,6 +2424,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         && match config.provider {
             #[cfg(feature = "codex")]
             Provider::Codex => false,
+            #[cfg(not(nanocode_codex_only))]
             Provider::Claude => {
                 matches!(config.claude_orchestration, ClaudeOrchestration::Direct)
                     && !(config.remote || local)
@@ -2822,6 +2875,7 @@ fn models() -> Value {
             "auto_compact_token_limit": auto_compact_limit,
         })
     };
+    #[cfg(not(nanocode_codex_only))]
     let claude = HarnessFamily::Claude
         .models()
         .map(|model| {
@@ -2890,11 +2944,13 @@ fn models() -> Value {
         {"id": "codex", "models": codex},
         {"id": "antigravity", "models": antigravity},
     ]});
-    #[cfg(all(feature = "codex", not(feature = "antigravity")))]
+    #[cfg(all(feature = "codex", not(feature = "antigravity"), not(nanocode_codex_only)))]
     let harnesses = json!({"harnesses": [
         {"id": "claude", "models": claude},
         {"id": "codex", "models": codex},
     ]});
+    #[cfg(nanocode_codex_only)]
+    let harnesses = json!({"harnesses": [{"id": "codex", "models": codex}]});
     #[cfg(not(feature = "codex"))]
     let harnesses = json!({"harnesses": [{"id": "claude", "models": claude}]});
     harnesses
