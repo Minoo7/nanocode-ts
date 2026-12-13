@@ -112,9 +112,7 @@ export function create(
     const writesGate =
       access !== 'read' &&
       statements.some(
-        (statement) =>
-          typeof statement[0] === 'string' &&
-          statement[0].includes('INTO mws_gate'),
+        (statement) => typeof statement[0] === 'string' && statement[0].includes('INTO mws_gate'),
       )
     const attached = access !== 'read' ? pendingCommit : undefined
     const clearPending = writesGate ? attached?.clear_pending_turn : undefined
@@ -173,25 +171,23 @@ export function create(
 
   return {
     commitNext(commit: CommitOptions) {
+      const alarm_ms = commit.alarm_ms !== undefined ? commit.alarm_ms : pendingCommit?.alarm_ms
+      const clear_cancelled = commit.clear_cancelled ?? pendingCommit?.clear_cancelled
+      const clear_pending_turn = commit.clear_pending_turn ?? pendingCommit?.clear_pending_turn
+      const session_id = commit.session_id ?? pendingCommit?.session_id
+      const turn_report = commit.turn_report ?? pendingCommit?.turn_report
       pendingCommit = {
-        ...(pendingCommit?.alarm_ms === undefined ? {} : { alarm_ms: pendingCommit.alarm_ms }),
+        ...(alarm_ms === undefined ? {} : { alarm_ms }),
         ...(pendingCommit?.bind === undefined && commit.bind === undefined
           ? {}
           : { bind: { ...pendingCommit?.bind, ...commit.bind } }),
-        ...(pendingCommit?.clear_pending_turn === undefined
-          ? {}
-          : { clear_pending_turn: pendingCommit.clear_pending_turn }),
-        ...(pendingCommit?.session_id === undefined
-          ? {}
-          : { session_id: pendingCommit.session_id }),
-        ...(commit.alarm_ms === undefined ? {} : { alarm_ms: commit.alarm_ms }),
-        ...(commit.clear_pending_turn === undefined
-          ? {}
-          : { clear_pending_turn: commit.clear_pending_turn }),
-        ...(commit.session_id === undefined ? {} : { session_id: commit.session_id }),
+        ...(clear_cancelled === undefined ? {} : { clear_cancelled }),
+        ...(clear_pending_turn === undefined ? {} : { clear_pending_turn }),
+        ...(session_id === undefined ? {} : { session_id }),
         ...(pendingCommit?.set_metadata === undefined && commit.set_metadata === undefined
           ? {}
           : { set_metadata: { ...pendingCommit?.set_metadata, ...commit.set_metadata } }),
+        ...(turn_report === undefined ? {} : { turn_report }),
       }
     },
     epoch: options.epoch,

@@ -214,14 +214,14 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     Ok(opened)
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "code-mode")]
 async fn log_store() -> Result<SharedGates, StoreError> {
     Ok(Arc::new(
         SqlGates::log(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?,
     ))
 }
 
-#[cfg(not(feature = "front"))]
+#[cfg(not(feature = "code-mode"))]
 async fn log_store() -> Result<SharedGates, StoreError> {
     Err(StoreError::Backend(
         "nanocode_wasm_gates.wasm opens gate sessions only on a sole_writer or sharded host; \

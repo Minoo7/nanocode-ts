@@ -13,7 +13,7 @@ mod gates;
 mod hand;
 #[cfg(feature = "heap-count")]
 mod heap;
-#[cfg(feature = "front")]
+#[cfg(feature = "code-mode")]
 mod host_cells;
 mod logs;
 #[cfg(not(nanocode_gates_only))]
@@ -62,7 +62,7 @@ use nanocode::{
     },
     tool_contract::{Tool, ToolCollection},
 };
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 use nanocode::{
     CodexHarness, Model, OpenAi,
     agent::ExecutionEnvironment,
@@ -86,7 +86,7 @@ enum Provider {
     Antigravity,
     #[default]
     Claude,
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     Codex,
     #[cfg(feature = "pi")]
     Pi,
@@ -124,7 +124,7 @@ enum RefusalFallback {
     Session,
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CyberAccessProgram {
@@ -133,7 +133,7 @@ enum CyberAccessProgram {
     Standard,
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 impl CyberAccessProgram {
     const fn into_sdk(self) -> SdkCyberAccessProgram {
         match self {
@@ -144,7 +144,7 @@ impl CyberAccessProgram {
     }
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodexOptions {
@@ -166,7 +166,7 @@ struct CodexOptions {
     verification_requested: bool,
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 impl CodexOptions {
     const fn tool_settings(self) -> nanocode::tool_contract::ToolSettings {
         nanocode::tool_contract::ToolSettings {
@@ -244,7 +244,7 @@ impl Provider {
                 nanocode::antigravity::DEFAULT_MODEL,
             ),
             Self::Claude => ModelSelection::Claude(ClaudeModel::Opus55),
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             Self::Codex => ModelSelection::Codex(Model::Sol),
             #[cfg(feature = "pi")]
             Self::Pi => nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
@@ -259,7 +259,7 @@ impl Provider {
                 |_| ModelSelection::new(HarnessFamily::Claude, model),
                 ModelSelection::Claude,
             ),
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             Self::Codex => model
                 .parse::<Model>()
                 .map(ModelSelection::Codex)
@@ -589,7 +589,7 @@ impl Environment {
         }
     }
 
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     fn codex(&self) -> ExecutionEnvironment {
         let timezone: Arc<str> = self.timezone.as_deref().unwrap_or("Etc/UTC").into();
         let zone = Arc::clone(&timezone);
@@ -667,12 +667,12 @@ impl Configuration {
             Provider::Claude if claude.is_some() => {
                 Err("providers.claude names the session's own provider, which the top-level fields configure".into())
             }
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             Provider::Codex if codex.is_some() => {
                 Err("providers.codex names the session's own provider, which the top-level fields configure".into())
             }
             Provider::Claude => Ok((Some(root), codex, None, None)),
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             Provider::Codex => Ok((claude, Some(root), None, None)),
             #[cfg(feature = "antigravity")]
             Provider::Antigravity => Ok((claude, codex, Some(root), None)),
@@ -944,7 +944,7 @@ impl WebSearch {
         match (self, provider) {
             (Self::All(enabled), _) => *enabled,
             (Self::Providers { claude, .. }, Provider::Claude) => *claude,
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
             #[cfg(feature = "antigravity")]
             (Self::Providers { .. }, Provider::Antigravity) => true,
@@ -1077,7 +1077,7 @@ fn is_openai_model(model: &str) -> bool {
         || lower.starts_with("codex")
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 fn is_anthropic_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let lower = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1309,10 +1309,10 @@ fn antigravity_harness(
     })
 }
 
-#[cfg(feature = "front")]
+#[cfg(feature = "antigravity")]
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
-#[cfg(feature = "front")]
+#[cfg(feature = "codex")]
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one session setting of the Codex harness"
@@ -1509,7 +1509,7 @@ fn build_workspace_tools(
             Arc::new(workspace::HostFiles),
             Arc::new(workspace::HostShell),
         ),
-        #[cfg(feature = "front")]
+        #[cfg(feature = "codex")]
         (WorkspaceTools::All, Provider::Codex) => nanocode::codex_tools::host_tools(
             root.into(),
             Arc::new(workspace::HostFiles),
@@ -1533,7 +1533,7 @@ fn build_workspace_tools(
         (WorkspaceTools::Files, Provider::Claude) => {
             nanocode::claude::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
         }
-        #[cfg(feature = "front")]
+        #[cfg(feature = "codex")]
         (WorkspaceTools::Files, Provider::Codex) => {
             nanocode::codex_tools::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
         }
@@ -1552,9 +1552,9 @@ fn attach_code_mode_tools(
     has_hands: bool,
     has_workspace: bool,
 ) -> Result<Tools, Opening> {
-    #[cfg(not(feature = "front"))]
+    #[cfg(not(feature = "code-mode"))]
     let _ = (local, has_hands, has_workspace);
-    #[cfg(feature = "front")]
+    #[cfg(feature = "code-mode")]
     let aliases = ["exec_command", "write_stdin", "apply_patch"]
         .into_iter()
         .filter(|name| {
@@ -1567,7 +1567,7 @@ fn attach_code_mode_tools(
         .into_builder()
         .without_defaults()
         .code_mode_host(executors.clone());
-    #[cfg(feature = "front")]
+    #[cfg(feature = "code-mode")]
     let builder = match local && !has_hands {
         true => builder.code_tools_heading(host_cells::globals(has_workspace, &aliases)),
         false => builder,
@@ -1597,20 +1597,20 @@ async fn setup_executors(
     attached_hands: Vec<AttachedHand>,
     log: &Arc<Log>,
 ) -> Result<HashMap<String, Hand>, Opening> {
-    #[cfg(not(feature = "front"))]
+    #[cfg(not(feature = "code-mode"))]
     let _ = (workspace, log, host_cells);
     if is_remote || local {
         let name: Arc<str> = executor_name
             .unwrap_or(if local { "local" } else { "default" })
             .into();
-        #[cfg(feature = "front")]
+        #[cfg(feature = "code-mode")]
         let host: Arc<dyn CodeModeHost> = if local {
             host_cells::select_host(workspace, Some(log.journals()), host_cells)
         } else {
             let host = remote::host(None, scope).await?;
             Arc::new(host.with_tool_selection(hand_tools.clone()))
         };
-        #[cfg(not(feature = "front"))]
+        #[cfg(not(feature = "code-mode"))]
         let host: Arc<dyn CodeModeHost> = Arc::new(
             remote::host(None, scope)
                 .await?
@@ -1660,7 +1660,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let thinking = config.thinking().map_err(configuration)?;
     let code_mode = config
         .code_mode
-        .unwrap_or(cfg!(feature = "front") && !config.remote);
+        .unwrap_or(cfg!(feature = "code-mode") && !config.remote);
     if code_mode && config.remote {
         return Err(configuration(
             "code_mode runs cells in this host; leave remote unset",
@@ -1700,7 +1700,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     };
     let parsed_environment: Option<Environment> =
         parse_raw_opt(config.environment.take()).map_err(configuration)?;
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex_environment = resolve(match &parsed_environment {
         Some(environment) => Some(environment.clone()),
         None => placement.then(Environment::default),
@@ -1724,17 +1724,23 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     let environment = resolve(environment)?;
     let (claude, codex, antigravity, pi_endpoint) = config.endpoints().map_err(configuration)?;
-    #[cfg(not(feature = "front"))]
+    #[cfg(not(feature = "code-mode"))]
     if codex.is_some() || antigravity.is_some() || pi_endpoint.is_some() || code_mode {
         return Err(configuration(
             "this module runs Claude sessions without Code Mode cells: leave providers.codex unset and code_mode unset or false",
         ));
     }
-    #[cfg(all(feature = "front", not(feature = "antigravity")))]
+    #[cfg(all(feature = "code-mode", not(feature = "codex")))]
+    if codex.is_some() {
+        return Err(configuration(
+            "this module was built without the codex provider",
+        ));
+    }
+    #[cfg(all(feature = "code-mode", not(feature = "antigravity")))]
     if antigravity.is_some() {
         return Err(configuration("this module was built without the antigravity provider"));
     }
-    #[cfg(all(feature = "front", not(feature = "pi")))]
+    #[cfg(all(feature = "code-mode", not(feature = "pi")))]
     if pi_endpoint.is_some() {
         return Err(configuration("this module was built without the pi provider"));
     }
@@ -1757,7 +1763,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         parse_raw_opt(config.deadline.take()).map_err(configuration)?;
     let claude_model = match config.provider {
         Provider::Claude => model.as_str(),
-        #[cfg(feature = "front")]
+        #[cfg(feature = "codex")]
         Provider::Codex => ClaudeModel::Opus55.as_str(),
         #[cfg(feature = "antigravity")]
         Provider::Antigravity => ClaudeModel::Opus55.as_str(),
@@ -1829,7 +1835,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
     }
     let store = log.session_store()?;
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex_search = codex
         .as_ref()
         .filter(|endpoint| {
@@ -1845,10 +1851,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 endpoint.subscription,
             )
         });
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex_options: CodexOptions =
         parse_raw_or_default(config.codex_options.take()).map_err(configuration)?;
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex = match codex {
         Some(endpoint) => {
             let default = match config.provider {
@@ -1925,7 +1931,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .any(|tool| tool.name() == name || tool.name() == "web_search")
     };
     let host_search = [host_tool("WebSearch"), host_tool("web__run")];
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let host_image = config
         .tools
         .iter()
@@ -1955,10 +1961,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     let claude_is_openai =
         matches!(config.provider, Provider::Claude) && is_openai_model(model.as_str());
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex_is_anthropic =
         matches!(config.provider, Provider::Codex) && is_anthropic_model(model.as_str());
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex_hosted_search = !codex_is_anthropic
         && model
             .as_codex()
@@ -1968,7 +1974,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let search = |family: Provider| -> Option<Arc<dyn Tool>> {
         let replaced = match family {
             Provider::Claude => host_search[0] || claude_is_openai,
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             Provider::Codex => host_search[1] || codex_hosted_search || codex_is_anthropic,
             #[cfg(feature = "antigravity")]
             Provider::Antigravity => true,
@@ -1985,7 +1991,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     claude_search_tokens.flatten(),
                 )) as Arc<dyn Tool>
             }),
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             Provider::Codex => codex_search
                 .as_ref()
                 .map(|(endpoint, prefix, subscription)| {
@@ -2002,11 +2008,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             Provider::Pi => None,
         }
     };
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let image_root = config.workspace.clone();
-    #[cfg(not(feature = "front"))]
+    #[cfg(not(feature = "codex"))]
     let image = |_: Provider| -> Option<Arc<dyn Tool>> { None };
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let image = |family: Provider| -> Option<Arc<dyn Tool>> {
         if !matches!(family, Provider::Codex) || host_image || codex_is_anthropic {
             return None;
@@ -2105,20 +2111,17 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
          settings: nanocode::tool_contract::ToolSettings,
          family: Provider,
          extract: &dyn Fn(Vec<String>) -> Option<Arc<dyn nanocode::gates::Extract>>| {
-            #[cfg(feature = "front")]
             let own = match (family, config.provider) {
-                (Provider::Claude, Provider::Claude) | (Provider::Codex, Provider::Codex) => true,
+                (Provider::Claude, Provider::Claude) => true,
+                #[cfg(feature = "codex")]
+                (Provider::Codex, Provider::Codex) => true,
                 #[cfg(feature = "antigravity")]
                 (Provider::Antigravity, Provider::Antigravity) => true,
                 #[cfg(feature = "pi")]
                 (Provider::Pi, Provider::Pi) => true,
+                #[cfg(any(feature = "codex", feature = "antigravity", feature = "pi"))]
                 _ => false,
             };
-            #[cfg(not(feature = "front"))]
-            let own = matches!(
-                (family, config.provider),
-                (Provider::Claude, Provider::Claude)
-            );
             if own {
                 let Log::Gates(gates) = log.as_ref();
                 let names = gates::CODE_MODE_TOOLS
@@ -2237,7 +2240,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             &|names| Some(Arc::new(nanocode::gates::ClaudeExtract::new(names))),
         )?));
     }
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     if let Some(harness) = codex {
         let hosted_search = !codex_is_anthropic
             && codex_hosted_search
@@ -2311,7 +2314,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             subagents.set_queued_spawns(true);
         }
     }
-    #[cfg(all(feature = "front", not(feature = "local-cells")))]
+    #[cfg(all(feature = "code-mode", not(feature = "local-cells")))]
     let _ = (config.cell_interrupt_checks, config.cell_memory_bytes);
     #[cfg(feature = "local-cells")]
     {
@@ -2834,11 +2837,11 @@ fn models() -> Value {
             )
         })
         .collect::<Vec<_>>();
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let vercel = ResponsesGateway::vercel();
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let workers_ai = ChatGateway::workers_ai("catalog");
-    #[cfg(feature = "front")]
+    #[cfg(feature = "codex")]
     let codex = Model::ALL
         .into_iter()
         .chain([Model::Glm53, Model::Kimi, Model::Mimo])
@@ -2881,18 +2884,18 @@ fn models() -> Value {
             )
         })
         .collect::<Vec<_>>();
-    #[cfg(all(feature = "front", feature = "antigravity"))]
+    #[cfg(all(feature = "codex", feature = "antigravity"))]
     let harnesses = json!({"harnesses": [
         {"id": "claude", "models": claude},
         {"id": "codex", "models": codex},
         {"id": "antigravity", "models": antigravity},
     ]});
-    #[cfg(all(feature = "front", not(feature = "antigravity")))]
+    #[cfg(all(feature = "codex", not(feature = "antigravity")))]
     let harnesses = json!({"harnesses": [
         {"id": "claude", "models": claude},
         {"id": "codex", "models": codex},
     ]});
-    #[cfg(not(feature = "front"))]
+    #[cfg(not(feature = "codex"))]
     let harnesses = json!({"harnesses": [{"id": "claude", "models": claude}]});
     harnesses
 }

@@ -53,6 +53,10 @@
       "types": "./dist/cloudflare/index.d.ts",
       "default": "./dist/cloudflare/index.js"
     },
+    "./cloudflare/claude": {
+      "types": "./dist/cloudflare/Claude.d.ts",
+      "default": "./dist/cloudflare/Claude.js"
+    },
     "./cloudflare/loader-cells": {
       "types": "./dist/cloudflare/LoaderCells.d.ts",
       "default": "./dist/cloudflare/LoaderCells.js"
