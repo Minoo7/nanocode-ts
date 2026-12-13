@@ -4,7 +4,7 @@
   <a href="https://nanocode.xyz/docs/guides/nanocode-ts">Guide</a> · <a href="https://nanocode.xyz/docs/api/wasm">API</a> · <a href="https://nanocode.xyz/cloudflare">Cloudflare Demo</a> · <a href="https://nanocode.xyz/vercel">Vercel Demo</a>
 </p>
 
-[nanocode](https://nanocode.xyz) agents in TypeScript: the Rust SDK compiled to one WebAssembly module, for Workers, Vercel Functions, Node and browsers. The module holds the agent. The host supplies SQL, model requests and tools.
+[nanocode](https://nanocode.xyz) agents in TypeScript: the Nanocode durable agent harness compiled to WebAssembly, for Workers, Vercel Functions, Node and browsers. The module holds the agent. The host supplies SQL, model requests and tools.
 
 <p align="center">
   <img alt="The TypeScript host sends commands to the WebAssembly module, which calls back for SQL, model requests, tools and events" src="assets/host.svg" />
