@@ -1,7 +1,9 @@
 import type * as Bash from '../../bash/Bash.ts'
 import * as Contracts from '../../Contracts.ts'
+import * as HostCells from '../../HostCells.ts'
 import type * as Remote from '../../Remote.ts'
 import type * as App from '../App.ts'
+import * as LoaderCells from '../LoaderCells.ts'
 import { headerJson } from './Http.ts'
 
 export type Child = { parent: string; parent_session_id: string; spec: Contracts.ChildOpen }
@@ -239,7 +241,7 @@ export function config<E extends App.Env>(
     ...(app.subagentBudgets ? { subagent_budgets: true } : {}),
     cell_interrupt_checks: cellInterruptChecks,
     cell_memory_bytes: Math.floor(runtimeMemoryBudgetBytes / 2),
-    ...(app.cells ? { host_cells: true } : {}),
+    ...(app.cells || env.LOADER || HostCells.available() ? { host_cells: true } : {}),
     cell_yield_ms: app.cellYieldMs ?? Math.max(45_000, (app.recoveryDelayMs ?? recoveryDelayMs) + 15_000),
     ...(descriptor.claude_orchestration === undefined
       ? {}
@@ -377,8 +379,18 @@ export function runtime<E extends App.Env>(
   const { app, authority, child, codexEndpoint, env, host, mcp, outbound, shell } = options
   const owner = {}
 
+  const cells =
+    typeof app.cells === 'function'
+      ? app.cells(env)
+      : (app.cells ??
+        (env.LOADER
+          ? HostCells.create({ evaluate: LoaderCells.create({ loader: env.LOADER }) })
+          : HostCells.available()
+            ? HostCells.create()
+            : undefined))
+
   return {
-    ...(app.cells ? { cells: typeof app.cells === 'function' ? app.cells() : app.cells } : {}),
+    ...(cells ? { cells } : {}),
     ...(shell ? { workspace: shell.workspace() } : {}),
     ...(descriptor.project_instructions && !child
       ? { instructions: descriptor.project_instructions }

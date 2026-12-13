@@ -38,6 +38,7 @@ import * as Sql from './Sql.ts'
 
 export type Env = {
   CLAUDE_MODEL?: string
+  LOADER?: WorkerLoader
   SELF?: Fetcher
   SESSIONS: DurableObjectNamespace
   WORKERS_AI_ACCOUNT_ID?: string
@@ -3864,7 +3865,7 @@ export declare namespace create {
       env: E,
     ): Promise<string | Principal | null> | string | Principal | null
     backgroundSliceMs?: number
-    cells?: HostCells.Cells | (() => HostCells.Cells)
+    cells?: HostCells.Cells | ((env: E) => HostCells.Cells | undefined)
     cellYieldMs?: number
     chaos?: boolean
     codeMode?: {
