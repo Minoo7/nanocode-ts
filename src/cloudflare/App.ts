@@ -3891,10 +3891,6 @@ export declare namespace create {
     maxZeroOutputModelCalls?: number
     modelStreamIdleMs?: number
     module?: WebAssembly.Module | Promise<WebAssembly.Module> | (() => Promise<WebAssembly.Module>)
-    readModule?:
-      | WebAssembly.Module
-      | Promise<WebAssembly.Module>
-      | (() => Promise<WebAssembly.Module>)
     resumeModule?:
       | WebAssembly.Module
       | Promise<WebAssembly.Module>
