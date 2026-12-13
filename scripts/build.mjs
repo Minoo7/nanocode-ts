@@ -168,6 +168,15 @@ let previousFront;
 try { previousFront = readFileSync("dist/nanocode_wasm_front.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousFront?.equals(frontBytes)) writeFileSync("dist/nanocode_wasm_front.wasm", frontBytes);
 
+const claude = spawnSync("cargo", [...toolchainArgs, "rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "front", "--no-default-features", "--features", "front-claude,local-cells", "--target-dir", "target/claude", ...buildStdArgs], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
+if (claude.error) throw claude.error;
+if (claude.status !== 0) process.exit(claude.status ?? 1);
+optimize("target/claude/wasm32-unknown-unknown/front/nanocode_wasm.wasm", "target/claude/wasm32-unknown-unknown/front/nanocode_wasm_claude.opt.wasm", convergeFlags);
+const claudeBytes = readFileSync("target/claude/wasm32-unknown-unknown/front/nanocode_wasm_claude.opt.wasm");
+let previousClaude;
+try { previousClaude = readFileSync("dist/nanocode_wasm_claude.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+if (!previousClaude?.equals(claudeBytes)) writeFileSync("dist/nanocode_wasm_claude.wasm", claudeBytes);
+
 const gates = spawnSync("cargo", [...toolchainArgs, "rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "gates", "--no-default-features", "--features", "agents", "--target-dir", "target/gates", ...buildStdArgs], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
 if (gates.error) throw gates.error;
 if (gates.status !== 0) process.exit(gates.status ?? 1);

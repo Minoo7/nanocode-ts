@@ -212,7 +212,7 @@ enum ClaudeOrchestration {
     Direct,
 }
 
-#[cfg(feature = "front")]
+#[cfg(not(nanocode_gates_only))]
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SubagentFacts {
@@ -905,14 +905,13 @@ enum WorkspaceToolSelection {
     },
 }
 
-#[cfg(feature = "front")]
-#[cfg(feature = "front")]
+#[cfg(not(nanocode_gates_only))]
 impl WorkspaceToolSelection {
     const fn get(&self, provider: Provider) -> Option<WorkspaceTools> {
         match (self, provider) {
             (Self::All(tools), _) => Some(*tools),
             (Self::Providers { claude, .. }, Provider::Claude) => *claude,
-            #[cfg(feature = "front")]
+            #[cfg(feature = "codex")]
             (Self::Providers { codex, .. }, Provider::Codex) => *codex,
             #[cfg(feature = "antigravity")]
             (Self::Providers { .. }, Provider::Antigravity) => None,
@@ -2368,6 +2367,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     #[cfg(not(nanocode_gates_only))]
     let direct_without_subagents = !CHILD.get()
         && match config.provider {
+            #[cfg(feature = "codex")]
             Provider::Codex => false,
             Provider::Claude => {
                 matches!(config.claude_orchestration, ClaudeOrchestration::Direct)
