@@ -316,20 +316,10 @@ function cloneSqlValue(value: Contracts.SqlValue): Contracts.SqlValue {
   return value
 }
 
-function lookupDeferredTemplate(
+function lookupDeferredTemplateValue(
   deferred: DeferredGate,
-  req: Lease.transaction.Request,
+  target: Contracts.SqlValue,
 ): Contracts.SqlValue | undefined {
-  if (req.kind !== 'log' || req.access !== 'read' || req.statements.length !== 1) return undefined
-  const readStmt = req.statements[0]
-  if (
-    !readStmt ||
-    readStmt.length !== 2 ||
-    readStmt[0] !== 'SELECT body FROM mws_template WHERE digest = ?1'
-  )
-    return undefined
-  const target = readStmt[1]
-  if (target === undefined || target === null) return undefined
   for (let i = deferred.req.statements.length - 1; i >= 0; i--) {
     const stmt = deferred.req.statements[i]
     if (
@@ -347,6 +337,34 @@ function lookupDeferredTemplate(
     }
   }
   return undefined
+}
+
+function lookupDeferredTemplates(
+  deferred: DeferredGate,
+  req: {
+    access?: Contracts.SqlAccess | undefined
+    kind: Contracts.SqlKind
+    statements: Contracts.Statement[]
+  },
+): Contracts.SqlValue[][][] | undefined {
+  if (req.kind !== 'log' || (req.access !== undefined && req.access !== 'read')) return undefined
+  if (req.statements.length === 0) return undefined
+  const out: Contracts.SqlValue[][][] = []
+  for (const readStmt of req.statements) {
+    if (
+      readStmt.length !== 2 ||
+      (readStmt[0] !== 'SELECT body FROM mws_template WHERE digest = ?1' &&
+        readStmt[0] !== 'SELECT body FROM mws_template WHERE digest = ?')
+    ) {
+      return undefined
+    }
+    const target = readStmt[1]
+    if (target === undefined || target === null) return undefined
+    const found = lookupDeferredTemplateValue(deferred, target)
+    if (found === undefined) return undefined
+    out.push([[found]])
+  }
+  return out
 }
 
 type DeferredGateAttachment = {
@@ -3910,6 +3928,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
       const remoteSql = RemoteSql.create(
         () => ({
+          sqlRead: async (req) => {
+            if (ref.deferredGate && !ref.deferredGate.flushed) {
+              const cachedTemplates = lookupDeferredTemplates(ref.deferredGate, req)
+              if (cachedTemplates !== undefined) {
+                return { kind: 'rows', rows: cachedTemplates }
+              }
+              await flushDeferredGate()
+            }
+            return ref.stub.sqlRead(req)
+          },
           sqlTransaction: async (req) => {
             if (
               ref.finishingRequestId !== undefined &&
@@ -3941,9 +3969,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }
             }
             if (ref.deferredGate && !ref.deferredGate.flushed) {
-              const cachedTemplate = lookupDeferredTemplate(ref.deferredGate, req)
-              if (cachedTemplate !== undefined) {
-                return { kind: 'rows', rows: [[[cachedTemplate]]] }
+              const cachedTemplates = lookupDeferredTemplates(ref.deferredGate, req)
+              if (cachedTemplates !== undefined) {
+                return { kind: 'rows', rows: cachedTemplates }
               }
               await flushDeferredGate()
             }
@@ -3955,6 +3983,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           freshGates: begun.fresh_gates,
           onSideband: (sideband) => applySideband(ref, sideband),
           readAhead: begun.read_ahead,
+          templateCacheBytes: Math.floor(runtimeMemoryBudgetBytes / 4),
           valueLimit: begun.value_limit,
         },
       )
@@ -4979,6 +5008,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     const readSql = RemoteSql.readOnly(stub, {
       readAhead: meta === read ? read.read_ahead : undefined,
+      templateCacheBytes: Math.floor(runtimeMemoryBudgetBytes / 4),
       valueLimit: meta.value_limit,
     })
     const ref: RunnerRef<E> = {

@@ -259,11 +259,21 @@ fn put_long(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+fn push_body_limit() -> Option<u64> {
+    super::MEMORY_BUDGET.with_borrow(|budget| {
+        budget
+            .as_ref()
+            .and_then(nanocode_sync::Budget::bytes_max)
+            .map(|limit| limit / 4)
+    })
+}
+
 async fn upload_body(upload: u32, body: RequestBody) {
     let mut chunks = body.open();
     drop(body);
     while let Some(chunk) = chunks.next().await {
         let written = match chunk {
+            Ok(bytes) if bytes.is_empty() => continue,
             Ok(bytes) => {
                 call_with_body_ref(
                     &HttpUploadOp {
@@ -346,7 +356,10 @@ impl Sender for WorkerTransport {
                         .wait()
                         .await
                 }
-                None => match usize::try_from(body.length()).ok() {
+                None => match usize::try_from(body.length())
+                    .ok()
+                    .filter(|_| push_body_limit().is_none_or(|limit| body.length() <= limit))
+                {
                     Some(length) => {
                         let slot = upload_id();
                         let mut pushed = PushedBody::begin(slot, length);

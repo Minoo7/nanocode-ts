@@ -57,6 +57,10 @@
       "types": "./dist/cloudflare/Claude.d.ts",
       "default": "./dist/cloudflare/Claude.js"
     },
+    "./cloudflare/codex": {
+      "types": "./dist/cloudflare/Codex.d.ts",
+      "default": "./dist/cloudflare/Codex.js"
+    },
     "./cloudflare/loader-cells": {
       "types": "./dist/cloudflare/LoaderCells.d.ts",
       "default": "./dist/cloudflare/LoaderCells.js"
@@ -152,6 +156,7 @@
     "./nanocode_board.wasm": "./dist/nanocode_board.wasm",
     "./nanocode_wasm.wasm": "./dist/nanocode_wasm.wasm",
     "./nanocode_wasm_claude.wasm": "./dist/nanocode_wasm_claude.wasm",
+    "./nanocode_wasm_codex.wasm": "./dist/nanocode_wasm_codex.wasm",
     "./nanocode_wasm_front.wasm": "./dist/nanocode_wasm_front.wasm",
     "./nanocode_wasm_gates.wasm": "./dist/nanocode_wasm_gates.wasm",
     "./nanocode_resume.wasm": "./dist/nanocode_resume.wasm",

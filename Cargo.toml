@@ -66,6 +66,12 @@ front-claude = [
     "code-mode",
     "subagents-lite",
 ]
+front-codex = [
+    "agents",
+    "code-mode",
+    "codex",
+    "subagents-lite",
+]
 full = [
     "front",
     "antigravity",
@@ -97,7 +103,7 @@ futures-channel = { version = "0.3.31", optional = true }
 futures-executor = { version = "0.3.31", optional = true }
 futures-util = { version = "0.3.31", optional = true }
 serde = { version = "1.0.228", features = ["derive"], optional = true }
-serde_json = { version = "1.0.149", features = ["preserve_order"], optional = true }
+serde_json = { version = "1.0.149", optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["max_level_off"], optional = true }
 
 [profile.dev]
@@ -131,7 +137,7 @@ opt-level = "z"
 inherits = "wasm"
 
 [profile.front.package.memchr]
-opt-level = 3
+opt-level = "z"
 
 [profile.front.package.nanocode-compression]
 opt-level = "z"
@@ -207,7 +213,6 @@ opt-level = "s"
 
 [patch.crates-io]
 graviola = { path = "../nanocodex/crates/patches/graviola" }
-indexmap = { path = "../nanocodex/crates/core/indexmap" }
 itoa = { path = "../nanocodex/crates/core/itoa" }
 memchr = { path = "../nanocodex/crates/core/memchr" }
 rustls = { path = "../nanocodex/crates/patches/rustls" }
@@ -221,4 +226,4 @@ serde_json = { path = "../nanocodex/crates/patches/serde_json" }
 unicode-normalization = { path = "../nanocodex/crates/core/unicode-normalization" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nanocode_gates_only)', 'cfg(nanocode_claude_codex_only)', 'cfg(nanocode_claude_only)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nanocode_gates_only)', 'cfg(nanocode_claude_codex_only)', 'cfg(nanocode_claude_only)', 'cfg(nanocode_codex_only)'] }

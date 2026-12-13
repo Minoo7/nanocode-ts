@@ -162,10 +162,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "indexmap"
-version = "2.14.0"
-
-[[package]]
 name = "itoa"
 version = "1.0.18"
 dependencies = [
@@ -1397,7 +1393,6 @@ dependencies = [
 name = "serde_json"
 version = "1.0.157"
 dependencies = [
- "indexmap",
  "itoa",
  "nanocode-sys",
  "serde_core",

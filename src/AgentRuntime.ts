@@ -224,12 +224,32 @@ export type Metrics = {
   bridge_reply_bytes: number
 }
 
+type RowRef = {
+  readonly digest: Uint8Array
+  readonly kind: 'row'
+  readonly length: number
+  readonly offset: number
+}
+
+type ManifestPart = Uint8Array | RowRef
+
+type RowResolver = {
+  readAsync?(digests: readonly Uint8Array[]): Promise<(Uint8Array | null)[]>
+  readSync?(digest: Uint8Array, length?: number): Uint8Array | null
+}
+
+type TemplateSqlHost = Contracts.SqlHost & {
+  readTemplateRows?(digests: readonly Uint8Array[]): Promise<(Uint8Array | null)[]>
+  readTemplateSync?(digest: Uint8Array, length?: number): Uint8Array | null
+}
+
 type BodyPusher = {
   begin(slot: number, length: number): void
   drop(slot: number): void
   push(slot: number, pointer: number, length: number): void
   pushCache(slot: number, lo: number, hi: number, pointer: number, length: number): void
   pushCached(slot: number, lo: number, hi: number): number
+  pushRow(slot: number, digest: Uint8Array, offset: number, length: number): void
   take(slot: number): Uint8Array | ReadableStream<Uint8Array>
   chunkPut(lo: number, hi: number, pointer: number, length: number): number
   chunkLength(lo: number, hi: number): number
@@ -240,9 +260,38 @@ type BodyPusher = {
   clear(): void
 }
 
+const bodyHexTable = Array.from({ length: 256 }, (_, value) => value.toString(16).padStart(2, '0'))
+
+function digestHex(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.byteLength; i++) out += bodyHexTable[bytes[i]!]!
+  return out
+}
+
+function wrapFixedLengthStream(
+  source: ReadableStream<Uint8Array>,
+  length: number,
+  highWaterMark: number,
+): ReadableStream<Uint8Array> {
+  const FixedLength = (
+    globalThis as {
+      FixedLengthStream?: new (
+        expectedLength: number,
+        queuingStrategy?: { highWaterMark?: number },
+      ) => TransformStream<Uint8Array, Uint8Array>
+    }
+  ).FixedLengthStream
+  if (typeof FixedLength !== 'function' || !Number.isSafeInteger(length) || length < 0)
+    return source
+  const fixed = new FixedLength(length, { highWaterMark })
+  void source.pipeTo(fixed.writable).catch(() => undefined)
+  return fixed.readable
+}
+
 function createBodyPusher(
   getMem: () => Uint8Array<ArrayBuffer>,
   maxChunkBytes?: number,
+  rows?: RowResolver,
 ): BodyPusher {
   const pinned = new Map<number, Uint8Array>()
   const cache = new Map<number, Uint8Array>()
@@ -256,11 +305,12 @@ function createBodyPusher(
   let prefixEnd = 0
   type Slot = {
     bytes: Uint8Array | undefined
+    hasRows: boolean
     limit: number
     offset: number
     ownedBytes: number
     partOwned: number[]
-    parts: Uint8Array[]
+    parts: ManifestPart[]
     pooled: boolean
     tail: Uint8Array | undefined
     tailLen: number
@@ -360,6 +410,7 @@ function createBodyPusher(
         const backing = ensurePool(length)
         pushed.set(slot, {
           bytes: backing,
+          hasRows: false,
           limit: length,
           offset: 0,
           ownedBytes: 0,
@@ -379,6 +430,7 @@ function createBodyPusher(
       }
       pushed.set(slot, {
         bytes: undefined,
+        hasRows: false,
         limit: 0,
         offset: 0,
         ownedBytes: 0,
@@ -512,29 +564,46 @@ function createBodyPusher(
       target.total += chunk.byteLength
       return chunk.byteLength
     },
+    pushRow: (slot: number, digest: Uint8Array, offset: number, length: number) => {
+      const target = pushed.get(slot)
+      if (!target || length === 0) return
+      if (offset < 0 || length < 0) throw new RangeError('invalid manifest row slice')
+      if (target.pooled) spillPooled(target)
+      flushTail(target)
+      target.hasRows = true
+      target.parts.push({ digest, kind: 'row', length, offset })
+      target.partOwned.push(0)
+      target.total += length
+    },
     take: (slot: number) => {
       const target = pushed.get(slot)
       if (!target) return new Uint8Array(0)
       flushTail(target)
       activeSlotsBytes -= target.ownedBytes
       pushed.delete(slot)
-      if (target.pooled && target.bytes) {
+      if (!target.hasRows && target.pooled && target.bytes) {
         return target.bytes.slice(0, target.offset)
       }
       if (target.total === 0) return new Uint8Array(0)
-      if (target.parts.length === 1) return target.parts[0]!
-      if (target.total <= streamThresholdBytes) {
-        const merged = new Uint8Array(target.total)
-        let offset = 0
-        for (const part of target.parts) {
-          merged.set(part, offset)
-          offset += part.byteLength
+      if (!target.hasRows) {
+        if (target.parts.length === 1) return target.parts[0] as Uint8Array
+        if (target.total <= streamThresholdBytes) {
+          const merged = new Uint8Array(target.total)
+          let offset = 0
+          for (const part of target.parts) {
+            const bytes = part as Uint8Array
+            merged.set(bytes, offset)
+            offset += bytes.byteLength
+          }
+          return merged
         }
-        return merged
       }
       const parts = target.parts
       const partOwned = target.partOwned
       let remainingOwned = target.ownedBytes
+      let pending: Uint8Array[] = []
+      let pendingIndex = 0
+      let pendingBytes = 0
       streamingBytes += remainingOwned
       let index = 0
       const releaseRemaining = () => {
@@ -542,14 +611,20 @@ function createBodyPusher(
           streamingBytes -= remainingOwned
           remainingOwned = 0
         }
+        if (pendingBytes > 0) {
+          streamingBytes -= pendingBytes
+          pendingBytes = 0
+        }
+        pending = []
+        pendingIndex = 0
         while (index < parts.length) {
           parts[index] = emptyBytes
           partOwned[index] = 0
           index++
         }
       }
-      const consume = (i: number): Uint8Array => {
-        const part = parts[i]!
+      const consumeBytes = (i: number): Uint8Array => {
+        const part = parts[i] as Uint8Array
         const owned = partOwned[i]!
         parts[i] = emptyBytes
         partOwned[i] = 0
@@ -559,45 +634,143 @@ function createBodyPusher(
         }
         return part
       }
-      return new ReadableStream<Uint8Array>({
-        pull(controller) {
+      const enqueueSliced = (
+        controller: ReadableStreamDefaultController<Uint8Array>,
+        slices: Uint8Array[],
+      ) => {
+        const firstSlice = slices[0]
+        if (!firstSlice) return
+        if (slices.length > 1) {
+          pending = slices
+          pendingIndex = 1
+          for (let i = 1; i < slices.length; i++) pendingBytes += slices[i]!.byteLength
+          streamingBytes += pendingBytes
+        }
+        controller.enqueue(firstSlice)
+      }
+      const source = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (pendingIndex < pending.length) {
+            const nextSlice = pending[pendingIndex]!
+            pending[pendingIndex] = emptyBytes
+            pendingIndex++
+            pendingBytes -= nextSlice.byteLength
+            streamingBytes -= nextSlice.byteLength
+            if (pendingIndex >= pending.length) {
+              pending = []
+              pendingIndex = 0
+            }
+            controller.enqueue(nextSlice)
+            return
+          }
           if (index >= parts.length) {
             releaseRemaining()
             controller.close()
             return
           }
           const first = parts[index]!
-          if (first.byteLength >= streamCoalesceBytes || index + 1 >= parts.length) {
-            controller.enqueue(consume(index++))
+          if (first instanceof Uint8Array) {
+            if (first.byteLength > streamBlockBytes) {
+              const whole = consumeBytes(index++)
+              const slices: Uint8Array[] = []
+              for (let off = 0; off < whole.byteLength; off += streamBlockBytes) {
+                slices.push(whole.subarray(off, Math.min(off + streamBlockBytes, whole.byteLength)))
+              }
+              enqueueSliced(controller, slices)
+              return
+            }
+            if (
+              first.byteLength >= streamCoalesceBytes ||
+              index + 1 >= parts.length ||
+              !(parts[index + 1] instanceof Uint8Array)
+            ) {
+              controller.enqueue(consumeBytes(index++))
+              return
+            }
+            let end = index
+            let size = 0
+            while (end < parts.length) {
+              const next = parts[end]!
+              if (!(next instanceof Uint8Array)) break
+              if (size > 0 && next.byteLength >= streamCoalesceBytes) break
+              if (size > 0 && size + next.byteLength > streamBlockBytes) break
+              size += next.byteLength
+              end++
+              if (size >= streamBlockBytes) break
+            }
+            if (end - index === 1) {
+              controller.enqueue(consumeBytes(index++))
+              return
+            }
+            const merged = new Uint8Array(size)
+            let offset = 0
+            while (index < end) {
+              const part = consumeBytes(index++)
+              merged.set(part, offset)
+              offset += part.byteLength
+            }
+            controller.enqueue(merged)
             return
           }
-          let end = index
-          let size = 0
-          while (end < parts.length) {
-            const next = parts[end]!
-            if (size > 0 && next.byteLength >= streamCoalesceBytes) break
-            if (size > 0 && size + next.byteLength > streamBlockBytes) break
-            size += next.byteLength
-            end++
-            if (size >= streamBlockBytes) break
+          const batch: RowRef[] = []
+          let batchBytes = 0
+          while (index < parts.length) {
+            const candidate = parts[index]!
+            if (candidate instanceof Uint8Array) break
+            if (batch.length > 0 && batchBytes + candidate.length > streamBlockBytes) break
+            parts[index] = emptyBytes
+            partOwned[index] = 0
+            index++
+            batch.push(candidate)
+            batchBytes += candidate.length
+            if (batchBytes >= streamBlockBytes) break
           }
-          if (end - index === 1) {
-            controller.enqueue(consume(index++))
-            return
+          const resolved = new Map<string, Uint8Array>()
+          const missDigests: Uint8Array[] = []
+          const missKeys: string[] = []
+          const seenMisses = new Set<string>()
+          for (const ref of batch) {
+            const k = digestHex(ref.digest)
+            if (resolved.has(k) || seenMisses.has(k)) continue
+            const syncHit = rows?.readSync?.(ref.digest)
+            if (syncHit) {
+              resolved.set(k, syncHit)
+              continue
+            }
+            seenMisses.add(k)
+            missDigests.push(ref.digest)
+            missKeys.push(k)
           }
-          const merged = new Uint8Array(size)
-          let offset = 0
-          while (index < end) {
-            const part = consume(index++)
-            merged.set(part, offset)
-            offset += part.byteLength
+          if (missDigests.length > 0) {
+            if (!rows?.readAsync) {
+              releaseRemaining()
+              throw new Error('manifest row streaming requires an async template row reader')
+            }
+            const fetched = await rows.readAsync(missDigests)
+            for (let i = 0; i < missKeys.length; i++) {
+              const body = fetched[i]
+              if (body) resolved.set(missKeys[i]!, body)
+            }
           }
-          controller.enqueue(merged)
+          const slices: Uint8Array[] = []
+          for (const ref of batch) {
+            const body = resolved.get(digestHex(ref.digest))
+            if (!body || ref.offset + ref.length > body.byteLength) {
+              releaseRemaining()
+              throw new Error('manifest template row missing or truncated')
+            }
+            const view = body.subarray(ref.offset, ref.offset + ref.length)
+            for (let off = 0; off < view.byteLength; off += streamBlockBytes) {
+              slices.push(view.subarray(off, Math.min(off + streamBlockBytes, view.byteLength)))
+            }
+          }
+          enqueueSliced(controller, slices)
         },
         cancel() {
           releaseRemaining()
         },
       })
+      return wrapFixedLengthStream(source, target.total, streamThresholdBytes)
     },
     chunkPut: (lo: number, hi: number, pointer: number, length: number) => {
       const k = key(lo, hi)
@@ -786,6 +959,23 @@ function engineHostImports(
     body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
       pusherOf().pushCache(slot, lo, hi, pointer, length),
     body_push_cached: (slot: number, lo: number, hi: number) => pusherOf().pushCached(slot, lo, hi),
+    body_push_row: (
+      slot: number,
+      key: number,
+      keyLength: number,
+      offset: number,
+      length: number,
+    ) => {
+      if (length === 0) return
+      pusherOf().pushRow(
+        slot,
+        getMem()
+          .subarray(key, key + keyLength)
+          .slice(),
+        offset,
+        length,
+      )
+    },
     chunk_put: (lo: number, hi: number, pointer: number, length: number) =>
       pusherOf().chunkPut(lo, hi, pointer, length),
     chunk_length: (lo: number, hi: number) => pusherOf().chunkLength(lo, hi),
@@ -891,7 +1081,7 @@ function engineHostImports(
 export async function localEngine(
   module: WebAssembly.Module,
   host: Contracts.EngineHost,
-  options?: { maxChunkBytes?: number | undefined },
+  options?: { maxChunkBytes?: number | undefined; rows?: RowResolver | undefined },
 ): Promise<Contracts.Engine & { readonly externalMemoryBytes: number }> {
   type Exports = {
     memory: WebAssembly.Memory
@@ -920,7 +1110,7 @@ export async function localEngine(
     if (cachedMem.buffer !== buffer) cachedMem = new Uint8Array(buffer)
     return cachedMem
   }
-  const pusher = createBodyPusher(mem, options?.maxChunkBytes)
+  const pusher = createBodyPusher(mem, options?.maxChunkBytes, options?.rows)
   const imports = engineHostImports(
     mem,
     () => pusher,
@@ -1118,7 +1308,20 @@ async function create(
         entries = undefined
       },
       wrap(inner: Contracts.SqlHost): Contracts.SqlHost {
+        const innerTemplate = inner as TemplateSqlHost
         return {
+          ...(innerTemplate.readTemplateRows
+            ? {
+                readTemplateRows: (digests: readonly Uint8Array[]) =>
+                  innerTemplate.readTemplateRows!(digests),
+              }
+            : {}),
+          ...(innerTemplate.readTemplateSync
+            ? {
+                readTemplateSync: (digest: Uint8Array, length?: number) =>
+                  innerTemplate.readTemplateSync!(digest, length),
+              }
+            : {}),
           dialect: inner.dialect,
           sole_writer: inner.sole_writer,
           sync_reads: inner.sync_reads,
@@ -1846,6 +2049,8 @@ async function create(
           internal.fail(new Error(state.decoder.decode(bytes)))
         },
         rowRead: (key, length) => {
+          const cached = (state.sql as TemplateSqlHost).readTemplateSync?.(key, length)
+          if (cached && cached.byteLength === length) return cached
           if (state.sql.sync_reads !== true) return null
           const rows = state.sql.transaction(
             'log',
@@ -2388,7 +2593,7 @@ async function create(
             throw error
           }
           await upload.writer.ready
-          await upload.writer.write(chunk.slice())
+          await upload.writer.write(chunk)
           return null
         }
         case 'http_finish': {
@@ -3357,9 +3562,57 @@ async function create(
         hostOptions.memory_budget !== undefined && hostOptions.memory_budget > 0
           ? Math.floor(hostOptions.memory_budget / 4)
           : undefined
+      const rowResolver: RowResolver = {
+        readAsync: async (digests) => {
+          const templateSql = state.sql as TemplateSqlHost
+          if (templateSql.readTemplateRows) return templateSql.readTemplateRows(digests)
+          const statements: Contracts.Statement[] = digests.map((digest) => [
+            'SELECT body FROM mws_template WHERE digest = ?1',
+            digest.byteOffset === 0 &&
+            digest.byteLength === digest.buffer.byteLength &&
+            digest.buffer instanceof ArrayBuffer
+              ? digest.buffer
+              : digest.slice().buffer,
+          ])
+          const rows = await state.sql.transaction('log', 'mws_template_stream', statements, 'read')
+          return statements.map((_, i) => {
+            const cell = rows[i]?.[0]?.[0]
+            if (cell instanceof ArrayBuffer) return new Uint8Array(cell)
+            if (ArrayBuffer.isView(cell))
+              return new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
+            return null
+          })
+        },
+        readSync: (digest, length) => {
+          const templateSql = state.sql as TemplateSqlHost
+          const cached = templateSql.readTemplateSync?.(digest, length)
+          if (cached) return cached
+          if (state.sql.sync_reads !== true) return null
+          const buf =
+            digest.byteOffset === 0 &&
+            digest.byteLength === digest.buffer.byteLength &&
+            digest.buffer instanceof ArrayBuffer
+              ? digest.buffer
+              : digest.slice().buffer
+          const rows = state.sql.transaction(
+            'log',
+            'gate_row_read',
+            [['SELECT body FROM mws_template WHERE digest = ?', buf]],
+            'read',
+          )
+          if (rows instanceof Promise) return null
+          const cell = rows[0]?.[0]?.[0]
+          if (!(cell instanceof ArrayBuffer)) return null
+          if (length !== undefined && cell.byteLength !== length) return null
+          return new Uint8Array(cell)
+        },
+      }
       state.engine = hostOptions.engine
         ? await hostOptions.engine(compiled, internal.engineHost())
-        : await localEngine(compiled, internal.engineHost(), { maxChunkBytes })
+        : await localEngine(compiled, internal.engineHost(), {
+            maxChunkBytes,
+            rows: rowResolver,
+          })
       state.timings.record('wasm.instantiate', performance.now() - started)
     },
 
