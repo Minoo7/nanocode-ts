@@ -1795,6 +1795,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E
     epoch: number
     readOnly?: boolean | undefined
+    subagents?: boolean | undefined
     ref: RunnerRef<E>
     scope: string
     sessionDate: string
@@ -2151,7 +2152,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const memoryBudget = runtimeMemoryBudgetBytes
     if (!app.module) throw new Error('App.create requires a WebAssembly module')
-    const runtimeModule = openOptions.readOnly && app.readModule ? app.readModule : app.module
+    const gatesOnly = Boolean(openOptions.readOnly && app.readModule && !openOptions.subagents)
+    const runtimeModule = gatesOnly ? app.readModule! : app.module
     const runtime = await AgentRuntime.instantiate(runtimeModule, sql, {
       ...(app.readModule ? { read_module: app.readModule } : {}),
       ...(app.resumeModule ? { resume_module: app.resumeModule } : {}),
@@ -2170,7 +2172,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       wake() {},
     })
 
-    const gatesOnly = Boolean(openOptions.readOnly && app.readModule)
     const cfg = SessionOptions.config(descriptor, {
       app,
       attached: gatesOnly ? [] : openOptions.attachedHands,
@@ -4707,6 +4708,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     read: ReadMeta,
     env: E,
     params: SessionParams,
+    options?: { subagents?: boolean | undefined },
   ): Promise<AgentRuntime.AgentRuntime> {
     // Transient read-only opens (GET /turns/:id legacy fallback, GET /events, GET /subagents)
     // use the dedicated readOnly semaphore so active drives NEVER 503-livelock turn reading/draining.
@@ -4778,6 +4780,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ref,
         scope,
         sessionDate: meta.session_date ?? new Date().toISOString().slice(0, 10),
+        subagents: options?.subagents,
         sessionId: meta.session_id ?? '',
         sql: readSql,
         stub,
@@ -5677,7 +5680,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           )
         const meta = Lease.alive(await stub.readMeta({ scope }))
         if (!meta.has_gates) return json({ agents: [], next_after_agent_id: null })
-        const runtime = await openReadOnlyRuntime(meta, env, params)
+        const runtime = await openReadOnlyRuntime(meta, env, params, { subagents: true })
         try {
           return json(
             await runtime.subagents.agentsPage({
@@ -5706,7 +5709,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const meta = Lease.alive(await stub.readMeta({ scope }))
       if (!meta.has_gates)
         return id === undefined ? json({ agents: [] }) : json({ error: 'subagent not found' }, 404)
-      const runtime = await openReadOnlyRuntime(meta, env, params)
+      const runtime = await openReadOnlyRuntime(meta, env, params, { subagents: true })
       try {
         const agents = await runtime.subagents.agents()
         if (id === undefined) return json({ agents })
