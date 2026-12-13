@@ -1504,6 +1504,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     spares.set(key, list)
   }
 
+  function workspaceFs(
+    sql: Contracts.SqlHost,
+    scope: string,
+    authority: App.SessionAuthority,
+    env: E,
+  ): SqlFileSystem.SqlFileSystem {
+    const workspace = app.workspace === false ? undefined : app.workspace
+    const blobs = workspace?.blobs?.(authority, env)
+    return SqlFileSystem.create(sql, {
+      ...(blobs ? { blobs } : {}),
+      ...(workspace?.externalThresholdBytes !== undefined
+        ? { externalThresholdBytes: workspace.externalThresholdBytes }
+        : {}),
+      scope,
+    })
+  }
+
   async function buildShell(
     sql: Contracts.SqlHost,
     scope: string,
@@ -2764,7 +2781,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         !parsed.images.every((path): path is string => typeof path === 'string') ||
         (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
           ? []
-          : await Files.promptImages(SqlFileSystem.create(remoteSql, { scope }), parsed.images, {
+          : await Files.promptImages(workspaceFs(remoteSql, scope, ref.descriptor, ref.env), parsed.images, {
               root: app.workspace?.cwd ?? '/workspace',
             })
       await runtime.submit(scope, {
@@ -3843,7 +3860,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
           ? []
           : await Files.promptImages(
-              SqlFileSystem.create(session.remoteSql, { scope }),
+              workspaceFs(session.remoteSql, scope, descriptor, env),
               input.images,
               { root: app.workspace?.cwd ?? '/workspace' },
             )
@@ -4043,7 +4060,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
                 ? []
                 : await Files.promptImages(
-                    SqlFileSystem.create(session.remoteSql, { scope }),
+                    workspaceFs(session.remoteSql, scope, descriptor, env),
                     input.images,
                     { root: app.workspace?.cwd ?? '/workspace' },
                   )
@@ -4280,7 +4297,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
                   ? []
                   : await Files.promptImages(
-                      SqlFileSystem.create(session.remoteSql, { scope }),
+                      workspaceFs(session.remoteSql, scope, descriptor, env),
                       input.images,
                       { root: app.workspace?.cwd ?? '/workspace' },
                     )
@@ -5468,9 +5485,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const url = new URL(request.url)
     if (request.method === 'GET') {
       const meta = Lease.alive(await stub.readMeta({ scope }))
-      const fs = SqlFileSystem.create(RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }), {
+      const fs = workspaceFs(
+        RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }),
         scope,
-      })
+        params.descriptor,
+        env,
+      )
       return url.searchParams.has('list')
         ? await Files.listing(fs, rest, { root })
         : await Files.response(fs, rest, { root })
@@ -5488,7 +5508,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     )
     if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
     const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
-    const fs = SqlFileSystem.create(remoteSql, { scope })
+    const fs = workspaceFs(remoteSql, scope, params.descriptor, env)
     const bytes = new Uint8Array(await request.arrayBuffer())
     const uploaded = await Files.upload(fs, url.searchParams.get('name') ?? '', bytes, {
       dir: root + '/uploads',

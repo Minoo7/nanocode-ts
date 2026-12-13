@@ -58,8 +58,13 @@ export async function create<E extends App.Env>(
     maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
     token: workspace?.github?.token,
   })
+  const blobs = workspace?.blobs?.(authority, env)
   const storage = SqlFileSystem.create(sql, {
+    ...(blobs ? { blobs } : {}),
     cache: true,
+    ...(workspace?.externalThresholdBytes !== undefined
+      ? { externalThresholdBytes: workspace.externalThresholdBytes }
+      : {}),
     ...(plainWorkspace && workspaceEmpty ? { empty: true } : {}),
     maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
     scope,
