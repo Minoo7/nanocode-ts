@@ -353,17 +353,13 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
     }
     // 4f824fc serves finished GET /turns/:id from savedTurnReport without opening a runtime;
     // exercise a cold subagents read so openReadOnlyRuntime + dispose are always verified.
-    const coldSubagentsRes = await appA.fetch(
-      new Request('https://test.local/sessions/' + sessionName + '/subagents', {
+    const coldEventsRes = await appB.fetch(
+      new Request('https://test.local/sessions/' + sessionName + '/events?after=0&limit=10', {
         method: 'GET',
       }),
-      envA,
+      envB,
     )
-    assert.equal(
-      coldSubagentsRes.status,
-      200,
-      'cold subagents read failed: ' + coldSubagentsRes.status,
-    )
+    assert.equal(coldEventsRes.status, 200, 'cold events read failed: ' + coldEventsRes.status)
     ops++
     assert.ok(
       runtimeRegistry.readOnlyOpens > 0,

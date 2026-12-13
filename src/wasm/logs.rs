@@ -9,7 +9,7 @@ use nanocode::{
     },
 };
 #[cfg(feature = "code-mode")]
-use nanocode_code_mode::code_mode::CellJournals;
+use nanocode_code_mode::code_mode::{CellJournalSink, CellJournals};
 use nanocode_tool_host::effects::EffectGate;
 use nanocode_turnlog::EffectClass;
 use serde_json::{Map, Value, value::RawValue};
@@ -47,11 +47,14 @@ impl Log {
 
     #[cfg(feature = "code-mode")]
     pub fn journals(&self) -> CellJournals {
+        self.cell_journal_sink()
+            .map_or_else(CellJournals::new, CellJournals::with_sink)
+    }
+
+    #[cfg(feature = "code-mode")]
+    pub fn cell_journal_sink(&self) -> Option<Arc<dyn CellJournalSink>> {
         match self {
-            Self::Gates(gates) => gates
-                .facts()
-                .cell_journals()
-                .map_or_else(CellJournals::new, |cells| CellJournals::with_sink(cells)),
+            Self::Gates(gates) => gates.facts().cell_journals().map(|cells| cells as Arc<dyn CellJournalSink>),
         }
     }
 

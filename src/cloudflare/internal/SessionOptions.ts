@@ -3,7 +3,6 @@ import * as Contracts from '../../Contracts.ts'
 import * as HostCells from '../../HostCells.ts'
 import type * as Remote from '../../Remote.ts'
 import type * as App from '../App.ts'
-import * as LoaderCells from '../LoaderCells.ts'
 import { headerJson } from './Http.ts'
 
 export type Child = { parent: string; parent_session_id: string; spec: Contracts.ChildOpen }
@@ -242,7 +241,8 @@ export function config<E extends App.Env>(
     cell_interrupt_checks: cellInterruptChecks,
     cell_memory_bytes: Math.floor(runtimeMemoryBudgetBytes / 2),
     ...(app.cells || env.LOADER || HostCells.available() ? { host_cells: true } : {}),
-    cell_yield_ms: app.cellYieldMs ?? Math.max(45_000, (app.recoveryDelayMs ?? recoveryDelayMs) + 15_000),
+    cell_yield_ms:
+      app.cellYieldMs ?? Math.max(45_000, (app.recoveryDelayMs ?? recoveryDelayMs) + 15_000),
     ...(descriptor.claude_orchestration === undefined
       ? {}
       : { claude_orchestration: descriptor.claude_orchestration }),
@@ -384,7 +384,18 @@ export function runtime<E extends App.Env>(
       ? app.cells(env)
       : (app.cells ??
         (env.LOADER
-          ? HostCells.create({ evaluate: LoaderCells.create({ loader: env.LOADER }) })
+          ? HostCells.create({
+              evaluate: (() => {
+                const loader = env.LOADER!
+                let pending: Promise<HostCells.Evaluate> | undefined
+                return async (source, context) => {
+                  const evaluate = await (pending ??= import('../LoaderCells.ts').then((mod) =>
+                    mod.create({ loader }),
+                  ))
+                  return evaluate(source, context)
+                }
+              })(),
+            })
           : HostCells.available()
             ? HostCells.create()
             : undefined))

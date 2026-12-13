@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-config",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-agent"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-agent-config"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-agent-core"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-types",
  "nanocode-hedge",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-agent-host"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-agent-types"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-tool-contracts",
  "nanocode-types-core",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-audio"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-sync",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-antigravity"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -344,6 +344,7 @@ dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-tools",
+ "nanocode-trace",
  "nanocode-types",
  "serde",
  "serde_json",
@@ -351,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-antigravity-client"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
  "nanocode-digest",
@@ -370,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-antigravity-tools"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-platform",
  "nanocode-process-contracts",
@@ -380,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-claude"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "nanocode-agent-config",
@@ -415,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-claude-client"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "nanocode-agent-types",
@@ -441,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-claude-tools"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-home",
  "nanocode-image",
@@ -456,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-codex"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -488,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-codex-client"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "nanocode-agent-types",
@@ -518,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-pi"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
@@ -540,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-backend-pi-tools"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-platform",
  "nanocode-process-contracts",
@@ -549,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-board"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-board-fold",
  "nanocode-cost-fold",
@@ -565,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-board-fold"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-machine",
@@ -576,14 +577,14 @@ dependencies = [
 
 [[package]]
 name = "nanocode-bytes"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-cell-journal"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sync",
  "serde",
@@ -592,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-code-mode"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-audio",
  "nanocode-cell-journal",
@@ -613,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-code-mode-engine"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "djs-embed",
  "nanocode-cell-journal",
@@ -631,14 +632,14 @@ dependencies = [
 
 [[package]]
 name = "nanocode-compression"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-cost-fold"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-types",
  "serde",
@@ -647,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-credential-pool"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
@@ -656,21 +657,21 @@ dependencies = [
 
 [[package]]
 name = "nanocode-digest"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-dispatch"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-board-fold",
 ]
 
 [[package]]
 name = "nanocode-dispatcher"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-board",
  "nanocode-dispatch",
@@ -679,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-durability"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability-core",
@@ -693,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-durability-core"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
@@ -705,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-executor"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-io",
  "nanocode-sys",
@@ -713,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-gatelog"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
@@ -726,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-gates"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-code-mode",
  "nanocode-durability-core",
@@ -743,11 +744,11 @@ dependencies = [
 
 [[package]]
 name = "nanocode-gif"
-version = "0.7.0"
+version = "1.0.0"
 
 [[package]]
 name = "nanocode-google-auth"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "graviola",
  "nanocode-digest",
@@ -761,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-hedge"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-platform",
  "nanocode-sync",
@@ -770,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-home"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-platform",
@@ -781,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-http"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
  "nanocode-compression",
@@ -799,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-image"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "nanocode-compression",
@@ -817,21 +818,21 @@ dependencies = [
 
 [[package]]
 name = "nanocode-io"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-jpeg"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-log-query"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-platform",
@@ -842,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-log-query-runtime"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
@@ -859,18 +860,18 @@ dependencies = [
 
 [[package]]
 name = "nanocode-machine"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-trace",
 ]
 
 [[package]]
 name = "nanocode-macro-support"
-version = "0.7.0"
+version = "1.0.0"
 
 [[package]]
 name = "nanocode-mcp"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "nanocode-digest",
@@ -884,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-mcp-events"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-http",
@@ -899,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-mcp-http"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-executor",
  "nanocode-http",
@@ -916,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-mcp-tools"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-executor",
@@ -940,11 +941,11 @@ dependencies = [
 
 [[package]]
 name = "nanocode-partitions"
-version = "0.7.0"
+version = "1.0.0"
 
 [[package]]
 name = "nanocode-platform"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-executor",
@@ -955,14 +956,14 @@ dependencies = [
 
 [[package]]
 name = "nanocode-png"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-compression",
 ]
 
 [[package]]
 name = "nanocode-process"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-executor",
  "nanocode-home",
@@ -977,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-process-contracts"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-home",
  "serde",
@@ -986,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-schema"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "nanocode-compression",
@@ -999,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-scope"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
@@ -1012,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-store-sqlite"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
@@ -1023,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-subagents"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-board",
@@ -1042,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-sync"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-executor",
  "nanocode-io",
@@ -1053,18 +1054,18 @@ dependencies = [
 
 [[package]]
 name = "nanocode-sys"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "djs-libm",
 ]
 
 [[package]]
 name = "nanocode-tempo"
-version = "0.7.0"
+version = "1.0.0"
 
 [[package]]
 name = "nanocode-tls"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "graviola",
  "nanocode-io",
@@ -1077,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-tool-contracts"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-types-core",
  "serde",
@@ -1086,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-tool-host"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
@@ -1108,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-tool-provider"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-home",
  "nanocode-tool-contracts",
@@ -1117,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-tool-runtime"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
@@ -1144,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-tools"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tools-macros",
@@ -1154,21 +1155,21 @@ dependencies = [
 
 [[package]]
 name = "nanocode-tools-macros"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-macro-support",
 ]
 
 [[package]]
 name = "nanocode-trace"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-turnlog"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-compression",
  "nanocode-digest",
@@ -1184,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-types"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-platform",
  "nanocode-sync",
@@ -1196,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-types-core"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
  "serde",
@@ -1205,11 +1206,11 @@ dependencies = [
 
 [[package]]
 name = "nanocode-url"
-version = "0.7.0"
+version = "1.0.0"
 
 [[package]]
 name = "nanocode-wasm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "futures-channel",
  "futures-executor",
@@ -1234,14 +1235,14 @@ dependencies = [
 
 [[package]]
 name = "nanocode-webp"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-websocket"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-executor",
@@ -1255,14 +1256,14 @@ dependencies = [
 
 [[package]]
 name = "nanocode-windows-sys"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-workspace-fs"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
  "nanocode-digest",
@@ -1275,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "nanocode-zstd"
-version = "0.7.0"
+version = "1.0.0"
 
 [[package]]
 name = "pin-project-lite"

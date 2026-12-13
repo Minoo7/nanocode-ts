@@ -15,6 +15,10 @@ export function runInWorkerActor<T>(fn: () => T): T {
 }
 
 export function wrapDoActor<T extends object>(instance: T): T {
+  const ctx = (instance as { ctx?: unknown }).ctx
+  if (ctx instanceof SimDurableObjectState) {
+    ctx.bindActor(instance as DoWebSocketHandler)
+  }
   return new Proxy(instance, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver)
@@ -430,8 +434,15 @@ export function createSimWebSocketPair(): [SimWebSocket, SimWebSocket] {
   return [client, server]
 }
 
+type DoWebSocketHandler = {
+  webSocketClose?(ws: SimWebSocket, code: number, reason: string, wasClean: boolean): unknown
+  webSocketError?(ws: SimWebSocket, error: unknown): unknown
+  webSocketMessage?(ws: SimWebSocket, message: string | ArrayBuffer): unknown
+}
+
 export class SimDurableObjectState {
   readonly id: { name?: string; toString(): string }
+  private wsHandler: DoWebSocketHandler | undefined
   readonly sqlStorage: SimSqlStorage
   readonly kv = new Map<string, unknown>()
   alarmAt: number | null = null
@@ -515,8 +526,33 @@ export class SimDurableObjectState {
     return fn()
   }
 
+  bindActor(handler: DoWebSocketHandler): void {
+    this.wsHandler = handler
+  }
+
   acceptWebSocket(socket: SimWebSocket, tags: string[] = []): void {
+    const alreadyAccepted = this.acceptedSockets.has(socket)
     this.acceptedSockets.set(socket, [...tags])
+    if (alreadyAccepted) return
+    socket.addEventListener('message', (event) => {
+      const raw = (event as { data: string | ArrayBuffer | Uint8Array }).data
+      const payload =
+        typeof raw === 'string'
+          ? raw
+          : raw instanceof ArrayBuffer
+            ? raw
+            : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+      void actorContext.run('do', () => this.wsHandler?.webSocketMessage?.(socket, payload))
+    })
+    socket.addEventListener('close', (event) => {
+      const info = (event ?? {}) as { code?: number; reason?: string }
+      void actorContext.run('do', () =>
+        this.wsHandler?.webSocketClose?.(socket, info.code ?? 1000, info.reason ?? '', true),
+      )
+    })
+    socket.addEventListener('error', (error) => {
+      void actorContext.run('do', () => this.wsHandler?.webSocketError?.(socket, error))
+    })
   }
 
   getWebSockets(tag?: string): SimWebSocket[] {

@@ -51,6 +51,15 @@ export class DurableObject {
     this.env = env
   }
 }
+export class RpcTarget {}
+export class WorkerEntrypoint {
+  ctx
+  env
+  constructor(ctx, env) {
+    this.ctx = ctx
+    this.env = env
+  }
+}
 `
 
 const fakeAgentRuntimeSource = `
@@ -96,8 +105,9 @@ export async function create() {
       if (state.driveHook) await state.driveHook(requestId)
       const view = turns.get(requestId)
       if (view) view.report.status = 'completed'
-      return { finished: true, retry: false, waiting: false, request_id: requestId }
+      return { finished: view ?? { report: { request_id: requestId, status: 'completed', ok: { message: 'done' } } }, retry: false, waiting: false }
     },
+    reads() {},
     async settle() {
       return true
     },
@@ -197,6 +207,7 @@ Module.registerHooks({
 })
 
 const AppRunner = await import('../src/cloudflare/internal/AppRunner.ts')
+const LocalWorkspace = await import('../src/cloudflare/internal/LocalWorkspace.ts')
 const SessionOptions = await import('../src/cloudflare/internal/SessionOptions.ts')
 const Tempo = await import('../src/machines/Tempo.ts')
 const Wallets = await import('../src/machines/vercel/Wallets.ts')
@@ -305,14 +316,15 @@ function makeStub(overrides: Record<string, unknown> = {}) {
       async sqlTransaction(arg: { statements?: [string, ...unknown[]][] }) {
         const stmts = arg.statements ?? []
         return {
-          kind: 'ok',
+          kind: 'rows',
           rows: stmts.map(([sql, ...params]) => {
-            if (sql.includes('WHERE scope = ? AND path = ?')) {
+            if (sql.includes('scope = ? AND') && sql.includes('path = ?')) {
               const p = String(params[params.length - 1] ?? '')
               const data = workspaceFiles.get(p)
               if (data) {
-                if (sql.startsWith('SELECT kind, data,')) return [['file', data, 1, 0o644]]
-                if (sql.startsWith('SELECT kind,'))
+                if (sql.startsWith('SELECT f.kind, f.data,'))
+                  return [['file', data, 1, 0o644, null, null]]
+                if (sql.startsWith('SELECT f.kind,'))
                   return [['file', data.byteLength, 0, 1, 0o644, data, null]]
               }
             }
@@ -370,7 +382,8 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
       resetMock()
       const { stub } = makeStub()
       const runner = AppRunner.create({
-        app: { authenticate: () => 'acct-1', wasm: {} as WebAssembly.Module },
+        app: { authenticate: () => 'acct-1', module: {} as WebAssembly.Module },
+        localWorkspace: LocalWorkspace.create,
         session: async () => stub as unknown as Parameters<typeof runner.handleTurn>[3]['stub'],
         valueLimit: 1024 * 1024,
       })
@@ -466,7 +479,8 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
     ])
 
     const runner = AppRunner.create({
-      app: { authenticate: () => 'acct-1', wasm: {} as WebAssembly.Module },
+      app: { authenticate: () => 'acct-1', module: {} as WebAssembly.Module },
+      localWorkspace: LocalWorkspace.create,
       session: async () =>
         holder.stub as unknown as Parameters<typeof runner.handleTurn>[3]['stub'],
       valueLimit: 1024 * 1024,
@@ -524,7 +538,8 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
     resetMock()
     const holder = makeStub()
     const runner = AppRunner.create({
-      app: { authenticate: () => 'acct-1', wasm: {} as WebAssembly.Module },
+      app: { authenticate: () => 'acct-1', module: {} as WebAssembly.Module },
+      localWorkspace: LocalWorkspace.create,
       session: async () =>
         holder.stub as unknown as Parameters<typeof runner.handleTurn>[3]['stub'],
       valueLimit: 1024 * 1024,

@@ -1,4 +1,4 @@
-import { CommandError, budget, type CommandContext, type Input, type Limits } from '../Shell.ts'
+import { CommandError, budget, type CommandContext, type Input, type Limits } from '../Context.ts'
 import { FsError, type FileSystem, type LinkStat } from '../../FileSystem.ts'
 import { decode } from '../Fs.ts'
 

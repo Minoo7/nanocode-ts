@@ -1631,7 +1631,7 @@ async fn setup_executors(
             .into();
         #[cfg(feature = "code-mode")]
         let host: Arc<dyn CodeModeHost> = if local {
-            host_cells::select_host(workspace, Some(log.journals()), host_cells)
+            host_cells::select_host(workspace, Some(log.journals()), log.cell_journal_sink(), host_cells)
         } else {
             let host = remote::host(None, scope).await?;
             Arc::new(host.with_tool_selection(hand_tools.clone()))
