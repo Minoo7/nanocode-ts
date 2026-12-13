@@ -10,11 +10,14 @@ import * as InstructionsCache from '../../internal/InstructionsCache.ts'
 import type * as App from '../App.ts'
 import * as IsolateMemory from './IsolateMemory.ts'
 
+const pythonDataPath = '/nanocode-ts/python.data'
+
 async function assetData(env: unknown): Promise<ArrayBuffer | undefined> {
-  const assets = (env as { ASSETS?: { fetch(url: string): Promise<Response> } } | undefined)?.ASSETS
+  const assets = (env as { ASSETS?: { fetch(input: string): Promise<Response> } } | undefined)
+    ?.ASSETS
   if (!assets) return undefined
-  const response = await assets.fetch('https://assets.local/python.data')
-  if (!response.ok) return undefined
+  const response = await assets.fetch('https://assets.invalid' + pythonDataPath)
+  if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + pythonDataPath)
   return response.arrayBuffer()
 }
 
