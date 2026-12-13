@@ -16,6 +16,7 @@
     "src/cloudflare/Gates.ts",
     "src/cloudflare/Gateway.ts",
     "src/cloudflare/Limit.ts",
+    "src/cloudflare/LoaderCells.ts",
     "src/cloudflare/Objects.ts",
     "src/cloudflare/Plans.ts",
     "src/cloudflare/Python.ts",

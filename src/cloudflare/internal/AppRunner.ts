@@ -1,11 +1,8 @@
 import * as AgentRuntime from '../../AgentRuntime.ts'
-import * as Bash from '../../bash/Bash.ts'
-import * as GitHub from '../../bash/GitHub.ts'
-import * as Mount from '../../bash/Mount.ts'
+import type * as Bash from '../../bash/Bash.ts'
+import type * as GitHub from '../../bash/GitHub.ts'
 import type * as Python from '../../bash/Python.ts'
-import * as PythonSci from '../../bash/PythonSci.ts'
-import * as Sources from '../../bash/Sources.ts'
-import * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
+import type * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
 import * as PlanModels from '../../client/Plans.ts'
 import * as Subagents from '../../client/Subagents.ts'
 import * as Contracts from '../../Contracts.ts'
@@ -16,7 +13,6 @@ import * as Published from '../../internal/Published.ts'
 import * as Mcp from '../../Mcp.ts'
 import type * as App from '../App.ts'
 import * as Plans from '../Plans.ts'
-import * as Sandbox from '../Sandbox.ts'
 import * as Executor from './Executor.ts'
 import { headerJson, json } from './Http.ts'
 import {
@@ -46,6 +42,8 @@ import {
   runtimeMemoryBudgetBytes,
   snapshotBytes,
   snapshotGates,
+  waitUntilHardCapMs,
+  waitUntilSliceMs,
   workersAiModel,
 } from './SessionOptions.ts'
 
@@ -290,8 +288,26 @@ type Subscribing = {
   result: Promise<boolean>
 }
 
+type DeferredGate = {
+  flushed: boolean
+  req: Lease.transaction.Request
+  requestId: string
+}
+
+type DeferredGateAttachment = {
+  alarm_ms?: number | null | undefined
+  clear_cancelled?: string | undefined
+  turn_report?: { report: string; request_id: string; scope: string } | undefined
+}
+
 type RunnerRef<E extends App.Env> = {
+  alarmClearedForTurn?: string | undefined
+  clearAlarmOnFinish?: boolean | undefined
+  deferredGate?: DeferredGate | undefined
+  finishingRequestId?: string | undefined
+  flushDeferredGate?: ((attach?: DeferredGateAttachment) => Promise<boolean>) | undefined
   hadRecovery?: boolean | undefined
+  notifiedTurns?: Set<string> | undefined
   abort: AbortController
   attachedHands: Lease.AttachedHand[]
   cancelled: Set<string>
@@ -567,11 +583,37 @@ async function assetData(env: unknown): Promise<ArrayBuffer | undefined> {
   return response.arrayBuffer()
 }
 
-function sciOption(
+let githubModule: Promise<typeof GitHub> | undefined
+function loadGitHub(): Promise<typeof GitHub> {
+  return (githubModule ??= import('../../bash/GitHub.ts'))
+}
+
+let sqlFileSystemModule: Promise<typeof SqlFileSystem> | undefined
+function loadSqlFileSystem(): Promise<typeof SqlFileSystem> {
+  return (sqlFileSystemModule ??= import('../../bash/SqlFileSystem.ts'))
+}
+
+function runtimeTotalBytes(runtime: AgentRuntime.AgentRuntime): number {
+  return runtime.memoryBytes + runtime.externalMemoryBytes
+}
+
+async function loadPromptImages(
+  sql: Contracts.SqlHost,
+  scope: string,
+  images: readonly string[],
+  root: string,
+): Promise<string[]> {
+  const SqlFileSystem = await loadSqlFileSystem()
+  return Files.promptImages(SqlFileSystem.create(sql, { scope }), images, { root })
+}
+
+async function sciOption(
   sci: Python.Sci | { fetch(input: string, init?: RequestInit): Promise<Response> } | undefined,
-): { sci?: Python.Sci } {
+): Promise<{ sci?: Python.Sci }> {
   if (!sci) return {}
-  return { sci: 'run' in sci || 'module' in sci ? sci : PythonSci.remote(sci) }
+  if ('run' in sci || 'module' in sci) return { sci }
+  const PythonSci = await import('../../bash/PythonSci.ts')
+  return { sci: PythonSci.remote(sci) }
 }
 
 async function bodyText(request: Request, limit: number): Promise<string | undefined> {
@@ -1223,6 +1265,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         })
         .catch(() => undefined)
     }
+    await notifyTurnComplete(ref, env, scope, sessionId, requestId, fallback)
     return fallback
   }
 
@@ -1455,7 +1498,39 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
+  async function notifyTurnComplete(
+    ref: RunnerRef<E>,
+    env: E,
+    scope: string,
+    sessionId: string,
+    requestId: string,
+    report: Contracts.TurnReport,
+  ): Promise<void> {
+    if (!app.onTurnComplete || unfinishedStatuses.has(report.status)) return
+    const key = scope + '\0' + requestId
+    ref.notifiedTurns ??= new Set()
+    if (ref.notifiedTurns.has(key)) return
+    ref.notifiedTurns.add(key)
+    try {
+      await Promise.resolve(
+        app.onTurnComplete(
+          {
+            account: ref.descriptor.account_id,
+            name: ref.descriptor.session_name,
+            report,
+            request_id: requestId,
+            scope,
+            session_id: sessionId,
+            status: report.status,
+          },
+          env,
+        ),
+      )
+    } catch {}
+  }
+
   async function persistTurnReport(persistOptions: {
+    clearAlarm?: boolean | undefined
     clearCancelled?: boolean | undefined
     env: E
     epoch?: number | undefined
@@ -1467,9 +1542,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     turnView?: Contracts.TurnView | undefined
   }): Promise<void> {
     const { env, epoch, ref, requestId, runtime, scope, sessionId } = persistOptions
-    if (!ref.stub.saveTurnReport) return
     const view = persistOptions.turnView ?? (await runtime.turn(scope, requestId).catch(() => null))
-    if (!view || unfinishedStatuses.has(view.report.status)) return
+    if (!view || unfinishedStatuses.has(view.report.status)) {
+      await ref.flushDeferredGate?.().catch(() => undefined)
+      return
+    }
     const full = await reported(
       runtime,
       scope,
@@ -1479,18 +1556,51 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       env,
       ref.metadata.codex_calls,
     ).catch(() => view.report)
-    if (unfinishedStatuses.has(full.status)) return
+    if (unfinishedStatuses.has(full.status)) {
+      await ref.flushDeferredGate?.().catch(() => undefined)
+      return
+    }
     const serialized = JSON.stringify(full)
-    if (encoder.encode(serialized).byteLength > valueLimit) return
-    await ref.stub
-      .saveTurnReport({
-        ...(persistOptions.clearCancelled ? { clear_cancelled: true } : {}),
-        ...(epoch === undefined ? {} : { epoch }),
-        report: serialized,
-        request_id: requestId,
-        scope,
+    const fitsValueLimit = encoder.encode(serialized).byteLength <= valueLimit
+    const deferred = ref.deferredGate
+    let piggybacked = false
+    if (
+      fitsValueLimit &&
+      deferred &&
+      !deferred.flushed &&
+      deferred.requestId === requestId &&
+      ref.flushDeferredGate
+    ) {
+      const shouldClearAlarm = Boolean(
+        (persistOptions.clearAlarm ?? ref.clearAlarmOnFinish) && !ref.childAlarm,
+      )
+      piggybacked = await ref.flushDeferredGate({
+        ...(shouldClearAlarm ? { alarm_ms: null } : {}),
+        ...(persistOptions.clearCancelled ? { clear_cancelled: requestId } : {}),
+        turn_report: {
+          report: serialized,
+          request_id: requestId,
+          scope,
+        },
       })
-      .catch(() => undefined)
+      if (piggybacked && shouldClearAlarm) {
+        ref.alarmClearedForTurn = requestId
+      }
+    } else if (deferred && !deferred.flushed && ref.flushDeferredGate) {
+      await ref.flushDeferredGate()
+    }
+    if (!piggybacked && fitsValueLimit && ref.stub.saveTurnReport) {
+      await ref.stub
+        .saveTurnReport({
+          ...(persistOptions.clearCancelled ? { clear_cancelled: true } : {}),
+          ...(epoch === undefined ? {} : { epoch }),
+          report: serialized,
+          request_id: requestId,
+          scope,
+        })
+        .catch(() => undefined)
+    }
+    await notifyTurnComplete(ref, env, scope, sessionId, requestId, full)
   }
 
   function takeSpare(request: Contracts.SpareSocket['request']): Contracts.SpareSocket | undefined {
@@ -1554,6 +1664,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               ['/workspace/AGENTS.md', workspaceInstructions ?? null],
             ])
           : undefined
+      const Sandbox = await import('../Sandbox.ts')
       return Sandbox.workspace(
         () => {
           const current = workspace?.sandbox?.(ref.env)
@@ -1574,6 +1685,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         { knownReads },
       )
     }
+    const [Bash, GitHub, Sources, SqlFileSystem, Mount] = await Promise.all([
+      import('../../bash/Bash.ts'),
+      loadGitHub(),
+      import('../../bash/Sources.ts'),
+      loadSqlFileSystem(),
+      workspace?.mounts ? import('../../bash/Mount.ts') : undefined,
+    ])
     const sources = Sources.create({
       archive:
         workspace?.github?.archive === false
@@ -1592,9 +1710,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       scope,
       sources,
     })
-    const fs = workspace?.mounts
-      ? Mount.create(storage, { mounts: workspace.mounts(authority, env) })
-      : storage
+    const fs =
+      workspace?.mounts && Mount
+        ? Mount.create(storage, { mounts: workspace.mounts(authority, env) })
+        : storage
     const resolved = await workspace?.resolve?.({ authority, env, fs })
     const cwd = resolved?.cwd ?? workspace?.cwd ?? '/workspace'
     if (plainWorkspace && cwd === '/workspace' && workspaceInstructions !== undefined) {
@@ -1613,7 +1732,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         : undefined
     const pythonService = workspace?.python?.(env)
     const sci = pythonService
-      ? { ...PythonSci.rpc(pythonService), mode: 'all' as const }
+      ? { ...(await import('../../bash/PythonSci.ts')).rpc(pythonService), mode: 'all' as const }
       : workspace?.pythonSci?.(env)
     const python =
       pythonModule || sci || workspace?.pythonUnavailable
@@ -1623,7 +1742,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             maxConcurrency: 1,
             maxRetainBytes: Math.floor(workspaceMemoryBytes * 0.75),
             module: pythonService ? false : pythonModule,
-            ...sciOption(sci),
+            ...(await sciOption(sci)),
             stepsPerMs: pythonStepsPerMs,
             unavailable: workspace?.pythonUnavailable,
           }
@@ -1674,15 +1793,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   function buildCellFetch(authority: App.SessionAuthority, env: E) {
     const token = app.github?.token
     const base = (subagent?: Contracts.Subagent): typeof fetch => {
-      const raw = app.codeMode?.fetch
-        ? app.codeMode.fetch(authority, env, subagent)
-        : GitHub.archives(fetch)
-      const authed = token
-        ? GitHub.wrap(raw, {
-            token: () => token(env, authority),
-          })
-        : raw
-      return Egress.guard(authed)
+      if (app.codeMode?.fetch && !token) {
+        return Egress.guard(app.codeMode.fetch(authority, env, subagent))
+      }
+      let resolved: Promise<typeof fetch> | undefined
+      const get = (): Promise<typeof fetch> =>
+        (resolved ??= loadGitHub().then((GitHub) => {
+          const raw = app.codeMode?.fetch
+            ? app.codeMode.fetch(authority, env, subagent)
+            : GitHub.archives(fetch)
+          const authed = token
+            ? GitHub.wrap(raw, {
+                token: () => token(env, authority),
+              })
+            : raw
+          return Egress.guard(authed)
+        }))
+      return Egress.mark(async (input, init) => (await get())(input, init))
     }
     const cell = base()
     return {
@@ -2057,7 +2184,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       dispatching() {},
       async durable() {},
       egress: () => egress(ref.env),
-      finishing: () => ({}),
+      finishing: (requestId: string) => {
+        ref.finishingRequestId = requestId
+        return {}
+      },
       grant: () => ref.descriptor.grant,
       hand: {
         active() {},
@@ -2540,10 +2670,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       released = true
       if (heartbeat !== undefined) clearInterval(heartbeat)
       ref.onControlPush = undefined
-      if (ref.control) {
-        ref.control.close()
-        ref.control = undefined
-      }
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
       syncActive(activeKey)
       ref.current = undefined
@@ -2704,6 +2830,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (driven.finished) {
           const wasCancelled = ref.cancelled.delete(activeId)
           await persistTurnReport({
+            clearAlarm: Boolean(
+              ref.clearAlarmOnFinish && pending.length <= 1 && ref.pendingSteers.length === 0,
+            ),
             ...(wasCancelled ? { clearCancelled: true } : {}),
             env: ref.env,
             epoch: ref.epoch,
@@ -2712,6 +2841,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             runtime,
             scope,
             sessionId,
+            turnView: driven.finished,
           })
           if (wasCancelled && !ref.stub.saveTurnReport) {
             await ref.stub
@@ -2769,6 +2899,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   runtime,
                   scope,
                   sessionId,
+                  turnView: driven.finished,
                 })
                 break
               }
@@ -2794,6 +2925,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void remoteSql
       return found.report
     } finally {
+      ref.finishingRequestId = undefined
+      await ref.flushDeferredGate?.().catch(() => undefined)
       ref.modelStreamOutcome = undefined
       ref.turnProgressObserver = undefined
       releaseDrive()
@@ -2848,9 +2981,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         !parsed.images.every((path): path is string => typeof path === 'string') ||
         (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
           ? []
-          : await Files.promptImages(SqlFileSystem.create(remoteSql, { scope }), parsed.images, {
-              root: app.workspace?.cwd ?? '/workspace',
-            })
+          : await loadPromptImages(
+              remoteSql,
+              scope,
+              parsed.images,
+              app.workspace?.cwd ?? '/workspace',
+            )
       await runtime.submit(scope, {
         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
         ...(images.length ? { images } : {}),
@@ -3179,7 +3315,37 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       declare()
       if (!ref.watched) {
-        if (ref.hadRecovery && events.some((entry) => { let o: unknown = entry.event; if (typeof o === 'string') { try { o = JSON.parse(o) } catch { return false } } const ev = o && typeof o === 'object' && (o as { source?: unknown }).source === 'agent' && (o as { event?: unknown }).event ? (o as { event: Record<string, unknown> }).event : (o as Record<string, unknown> | null); const t = ev?.type; return t === 'tool.result' || t === 'turn.completed' || t === 'assistant.message' || (t === 'model.call.completed' && Number(((ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage?.output_tokens) ?? 0) > 0) })) {
+        if (
+          ref.hadRecovery &&
+          events.some((entry) => {
+            let o: unknown = entry.event
+            if (typeof o === 'string') {
+              try {
+                o = JSON.parse(o)
+              } catch {
+                return false
+              }
+            }
+            const ev =
+              o &&
+              typeof o === 'object' &&
+              (o as { source?: unknown }).source === 'agent' &&
+              (o as { event?: unknown }).event
+                ? (o as { event: Record<string, unknown> }).event
+                : (o as Record<string, unknown> | null)
+            const t = ev?.type
+            return (
+              t === 'tool.result' ||
+              t === 'turn.completed' ||
+              t === 'assistant.message' ||
+              (t === 'model.call.completed' &&
+                Number(
+                  (ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage
+                    ?.output_tokens ?? 0,
+                ) > 0)
+            )
+          })
+        ) {
           ref.hadRecovery = false
           enqueuePublished(() => ({ bytes, events }))
         }
@@ -3325,7 +3491,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       input.hand === undefined &&
       !keepsCrossRequestIo(existing) &&
       existing.runtime.reusable &&
-      existing.runtime.memoryBytes <= retireBytes
+      runtimeTotalBytes(existing.runtime) <= retireBytes
     ) {
       const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
       if (boundError) return { error: boundError }
@@ -3569,7 +3735,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         !keepsCrossRequestIo(existing) &&
         existing.epoch === begun.epoch &&
         existing.runtime.reusable &&
-        existing.runtime.memoryBytes <= retireBytes &&
+        runtimeTotalBytes(existing.runtime) <= retireBytes &&
         existing.configKey ===
           configDigest(
             descriptor,
@@ -3714,9 +3880,71 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return channel
       }
       ref.connectControl = () => openControl().connect()
+      const flushDeferredGate = async (attach?: DeferredGateAttachment): Promise<boolean> => {
+        const held = ref.deferredGate
+        if (!held || held.flushed) return false
+        held.flushed = true
+        ref.deferredGate = undefined
+        const merged: Lease.transaction.Request = {
+          ...held.req,
+          ...(attach?.alarm_ms === undefined ? {} : { alarm_ms: attach.alarm_ms }),
+          ...(attach?.clear_cancelled === undefined
+            ? {}
+            : { clear_cancelled: attach.clear_cancelled }),
+          ...(attach?.turn_report === undefined ? {} : { turn_report: attach.turn_report }),
+        }
+        const res = await openControl().sqlTransaction(merged)
+        if (res.kind === 'deleted') {
+          throw new RemoteSql.StaleLeaseError({ current: 0, deleted: true, epoch: ref.epoch })
+        }
+        if (res.kind === 'stale') {
+          throw new RemoteSql.StaleLeaseError({
+            current: res.epoch,
+            deleted: res.deleted,
+            epoch: ref.epoch,
+          })
+        }
+        if (res.kind === 'error') throw new Error(res.message)
+        if (res.sideband) await applySideband(ref, res.sideband)
+        return attach?.turn_report !== undefined
+      }
+      ref.flushDeferredGate = flushDeferredGate
+
       const remoteSql = RemoteSql.create(
         () => ({
-          sqlTransaction: (req) => openControl().sqlTransaction(req),
+          sqlTransaction: async (req) => {
+            if (
+              ref.finishingRequestId !== undefined &&
+              ref.deferredGate === undefined &&
+              req.kind === 'log' &&
+              req.access === 'write' &&
+              req.statements.length > 0
+            ) {
+              const lastSql = req.statements[req.statements.length - 1]?.[0]
+              const isClosingGate =
+                typeof lastSql === 'string' &&
+                /^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+mws_gate\b/i.test(lastSql) &&
+                req.statements.every(
+                  (stmt) => typeof stmt[0] === 'string' && !/\bRETURNING\b/i.test(stmt[0]),
+                )
+              if (isClosingGate) {
+                ref.deferredGate = {
+                  flushed: false,
+                  req,
+                  requestId: ref.finishingRequestId,
+                }
+                ref.finishingRequestId = undefined
+                return {
+                  kind: 'rows',
+                  rows: req.statements.map(() => []),
+                }
+              }
+            }
+            if (ref.deferredGate && !ref.deferredGate.flushed) {
+              await flushDeferredGate()
+            }
+            return openControl().sqlTransaction(req)
+          },
         }),
         {
           epoch: begun.epoch,
@@ -3782,6 +4010,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             runtimeIsolateIds.delete(runtime)
             IsolateMemory.unregister(isolateId)
           },
+          externalMemoryBytes: () => runtime.externalMemoryBytes,
           hasWorkspace: hasLocalWorkspace,
           lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
           memoryBytes: () => runtime.memoryBytes,
@@ -3926,10 +4155,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         input.images.length === 0 ||
         (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
           ? []
-          : await Files.promptImages(
-              SqlFileSystem.create(session.remoteSql, { scope }),
+          : await loadPromptImages(
+              session.remoteSql,
+              scope,
               input.images,
-              { root: app.workspace?.cwd ?? '/workspace' },
+              app.workspace?.cwd ?? '/workspace',
             )
       const submitted = await session.runtime.submit(scope, {
         ...(input.hand === undefined ? {} : { hand: input.hand as string }),
@@ -4126,10 +4356,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               input.images.length === 0 ||
               (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
                 ? []
-                : await Files.promptImages(
-                    SqlFileSystem.create(session.remoteSql, { scope }),
+                : await loadPromptImages(
+                    session.remoteSql,
+                    scope,
                     input.images,
-                    { root: app.workspace?.cwd ?? '/workspace' },
+                    app.workspace?.cwd ?? '/workspace',
                   )
 
             const submitted = await session.runtime.submit(scope, {
@@ -4204,7 +4435,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           session.watched = ref.watched
           session.lastUsedAt = Date.now()
           if (
-            session.runtime.memoryBytes > retireBytes ||
+            runtimeTotalBytes(session.runtime) > retireBytes ||
             keepsCrossRequestIo(session) ||
             IsolateMemory.totalBytes() > isolateSoftBudget
           )
@@ -4363,10 +4594,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 input.images.length === 0 ||
                 (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
                   ? []
-                  : await Files.promptImages(
-                      SqlFileSystem.create(session.remoteSql, { scope }),
+                  : await loadPromptImages(
+                      session.remoteSql,
+                      scope,
                       input.images,
-                      { root: app.workspace?.cwd ?? '/workspace' },
+                      app.workspace?.cwd ?? '/workspace',
                     )
 
               const submitted = await session.runtime.submit(scope, {
@@ -4428,52 +4660,50 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 if (attempt === 0) continue
                 return json({ error: 'runner lease moved; retry request' }, 409)
               }
-              const delegateLongTurnToRecover =
-                Boolean(env.SELF) &&
-                app.backgroundSliceMs === undefined &&
-                deferredQueued.length === 0
-              if (delegateLongTurnToRecover) {
-                await stub.armRecoveryAlarm({ delay_ms: 0, handoff: true }).catch(() => undefined)
-                await evict(key, session)
-              } else {
-                session.remoteSql.commitNext({ clear_pending_turn: requestId })
-                const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
-                const hardCapMs =
-                  app.backgroundSliceMs !== undefined
-                    ? Math.max(app.backgroundSliceMs + 50, app.backgroundSliceMs * 4)
-                    : 24_000
-                const background = (async () => {
-                  let ended = false
-                  let hardCapped = false
-                  const finishUse = () => {
-                    if (ended) return
-                    ended = true
-                    endUse(key, session)
-                  }
-                  let triggerHardCap: (() => void) | undefined
-                  const hardCap = setTimeout(() => {
-                    hardCapped = true
-                    slice.yielded = true
-                    const reason = new Error('background waitUntil slice cap')
-                    if (!ref.abort.signal.aborted) ref.abort.abort(reason)
-                    ref.releaseHands()
-                    triggerHardCap?.()
-                  }, hardCapMs)
-                  try {
-                    const driveWork = (async () => {
-                      if (deferredQueued.length > 0) {
-                        await runQueued({
-                          activeKey: key,
-                          queued: deferredQueued,
-                          ref,
-                          remoteSql: session.remoteSql,
-                          runtime: session.runtime,
-                          scope,
-                          sessionId: session.sessionId,
-                          slice,
-                        })
-                      }
-                      if (!slice.yielded && !hardCapped) {
+              session.remoteSql.commitNext({ clear_pending_turn: requestId })
+              const slice = {
+                maxDurationMs: app.backgroundSliceMs ?? waitUntilSliceMs,
+                yielded: false,
+              }
+              const hardCapMs =
+                app.backgroundSliceMs !== undefined
+                  ? Math.max(app.backgroundSliceMs + 50, app.backgroundSliceMs * 4)
+                  : waitUntilHardCapMs
+              const background = (async () => {
+                let ended = false
+                let hardCapped = false
+                const finishUse = () => {
+                  if (ended) return
+                  ended = true
+                  endUse(key, session)
+                }
+                let triggerHardCap: (() => void) | undefined
+                const hardCap = setTimeout(() => {
+                  hardCapped = true
+                  slice.yielded = true
+                  const reason = new Error('background waitUntil slice cap')
+                  if (!ref.abort.signal.aborted) ref.abort.abort(reason)
+                  ref.releaseHands()
+                  triggerHardCap?.()
+                }, hardCapMs)
+                try {
+                  const driveWork = (async () => {
+                    if (deferredQueued.length > 0) {
+                      await runQueued({
+                        activeKey: key,
+                        queued: deferredQueued,
+                        ref,
+                        remoteSql: session.remoteSql,
+                        runtime: session.runtime,
+                        scope,
+                        sessionId: session.sessionId,
+                        slice,
+                      })
+                    }
+                    if (!slice.yielded && !hardCapped) {
+                      ref.clearAlarmOnFinish = true
+                      ref.alarmClearedForTurn = undefined
+                      try {
                         await driveToCompletion({
                           activeKey: key,
                           descriptor,
@@ -4485,53 +4715,60 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                           sessionId: session.sessionId,
                           slice,
                         })
+                      } finally {
+                        ref.clearAlarmOnFinish = false
                       }
-                    })()
-                    const capBound = new Promise<void>((resolve) => {
-                      const arm = () => void settledWithin(driveWork, 1_500).then(resolve)
-                      if (hardCapped) arm()
-                      else triggerHardCap = arm
-                    })
-                    await Promise.race([driveWork, capBound])
-                    if (!hardCapped) {
-                      await delivery.flush()
-                      session.watched = ref.watched
                     }
-                    if (slice.yielded || hardCapped) {
-                      await stub
-                        .armRecoveryAlarm({ delay_ms: hardCapped ? 0 : 100, handoff: true })
-                        .catch(() => undefined)
-                      finishUse()
-                      await evict(key, session)
-                      return
-                    }
+                  })()
+                  const capBound = new Promise<void>((resolve) => {
+                    const arm = () => void settledWithin(driveWork, 1_500).then(resolve)
+                    if (hardCapped) arm()
+                    else triggerHardCap = arm
+                  })
+                  await Promise.race([driveWork, capBound])
+                  if (!hardCapped) {
+                    await delivery.flush()
+                    session.watched = ref.watched
+                  }
+                  if (slice.yielded || hardCapped) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: hardCapped ? 0 : 100, handoff: true })
+                      .catch(() => undefined)
+                    finishUse()
+                    await evict(key, session)
+                    return
+                  }
+                  if (ref.alarmClearedForTurn !== requestId) {
                     await stub
                       .setAlarm({ delay_ms: null, epoch: session.epoch })
                       .catch(() => undefined)
-                    session.lastUsedAt = Date.now()
-                    finishUse()
-                    if (
-                      session.runtime.memoryBytes > retireBytes ||
-                      keepsCrossRequestIo(session) ||
-                      IsolateMemory.totalBytes() > isolateSoftBudget
-                    )
-                      await evict(key, session)
-                  } catch {
-                    if (hardCapped) {
-                      await stub
-                        .armRecoveryAlarm({ delay_ms: 0, handoff: true })
-                        .catch(() => undefined)
-                    }
-                    finishUse()
-                    await evict(key, session)
-                  } finally {
-                    clearTimeout(hardCap)
-                    finishUse()
                   }
-                })()
-                handedToBackground = true
-                ctx.waitUntil(background)
-              }
+                  ref.alarmClearedForTurn = undefined
+                  session.lastUsedAt = Date.now()
+                  finishUse()
+                  if (
+                    runtimeTotalBytes(session.runtime) > retireBytes ||
+                    keepsCrossRequestIo(session) ||
+                    IsolateMemory.totalBytes() > isolateSoftBudget
+                  )
+                    await evict(key, session)
+                } catch {
+                  if (hardCapped) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: 0, handoff: true })
+                      .catch(() => undefined)
+                  }
+                  finishUse()
+                  await evict(key, session)
+                } finally {
+                  ref.clearAlarmOnFinish = false
+                  ref.alarmClearedForTurn = undefined
+                  clearTimeout(hardCap)
+                  finishUse()
+                }
+              })()
+              handedToBackground = true
+              ctx.waitUntil(background)
             } else if (deferredQueued.length > 0) {
               const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
               const hardCapMs =
@@ -4590,7 +4827,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   session.lastUsedAt = Date.now()
                   finishUse()
                   if (
-                    session.runtime.memoryBytes > retireBytes ||
+                    runtimeTotalBytes(session.runtime) > retireBytes ||
                     keepsCrossRequestIo(session) ||
                     IsolateMemory.totalBytes() > isolateSoftBudget
                   )
@@ -4613,7 +4850,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             } else {
               if (
                 keepsCrossRequestIo(session) ||
-                session.runtime.memoryBytes > retireBytes ||
+                runtimeTotalBytes(session.runtime) > retireBytes ||
                 IsolateMemory.totalBytes() > isolateSoftBudget
               ) {
                 await evict(key, session)
@@ -4788,6 +5025,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         active: true,
         child: false,
         evict: async () => {},
+        externalMemoryBytes: () => runtime.externalMemoryBytes,
         hasWorkspace: false,
         lastUsedAt: () => Date.now(),
         memoryBytes: () => runtime.memoryBytes,
@@ -5059,7 +5297,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
       }
       const retireBytes = runtimeMemoryBudgetBytes
-      if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+      if (
+        runtimeTotalBytes(session.runtime) > retireBytes ||
+        keepsCrossRequestIo(session) ||
+        IsolateMemory.totalBytes() > isolateSoftBudget
+      )
         await evict(key, session)
       return failed ? 'failed' : 'done'
     } finally {
@@ -5552,6 +5794,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const url = new URL(request.url)
     if (request.method === 'GET') {
       const meta = Lease.alive(await stub.readMeta({ scope }))
+      const SqlFileSystem = await loadSqlFileSystem()
       const fs = SqlFileSystem.create(RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }), {
         scope,
       })
@@ -5572,6 +5815,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     )
     if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
     const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
+    const SqlFileSystem = await loadSqlFileSystem()
     const fs = SqlFileSystem.create(remoteSql, { scope })
     const bytes = new Uint8Array(await request.arrayBuffer())
     const uploaded = await Files.upload(fs, url.searchParams.get('name') ?? '', bytes, {
@@ -5675,9 +5919,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const cached = await stub.subagentDirectory({ scope })
         if (cached !== null) {
           const all = JSON.parse(cached) as Contracts.AgentDirectoryEntry[]
-          const filtered = afterId === undefined ? all : all.filter((entry) => entry.agent_id > afterId)
+          const filtered =
+            afterId === undefined ? all : all.filter((entry) => entry.agent_id > afterId)
           const page = filtered.slice(0, pageLimit)
-          const next = filtered.length > pageLimit ? (page[page.length - 1]?.agent_id ?? null) : null
+          const next =
+            filtered.length > pageLimit ? (page[page.length - 1]?.agent_id ?? null) : null
           return json({ agents: page, next_after_agent_id: next })
         }
         const meta = Lease.alive(await stub.readMeta({ scope }))

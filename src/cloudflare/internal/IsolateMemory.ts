@@ -20,6 +20,7 @@ export type TrackedRuntime = {
   active: boolean
   child: boolean
   evict(): Promise<void>
+  externalMemoryBytes?: (() => number) | undefined
   hasWorkspace: boolean
   lastUsedAt(): number
   memoryBytes(): number
@@ -85,6 +86,7 @@ export function reservationBytes(hasWorkspace: boolean): number {
 export function estimatedBytes(entry: TrackedRuntime): number {
   return (
     Math.max(entry.memoryBytes(), runtimeFloorBytes) +
+    (entry.externalMemoryBytes?.() ?? 0) +
     runtimeJsOverheadBytes +
     (entry.hasWorkspace ? workspaceShellOverheadBytes : 0)
   )
@@ -100,10 +102,13 @@ export function totalBytes(): number {
 
 export function rawWasmBytes(): number {
   let total = 0
-  for (const entry of runtimes.values()) total += Math.max(entry.memoryBytes(), runtimeFloorBytes)
+  for (const entry of runtimes.values()) {
+    total += Math.max(entry.memoryBytes(), runtimeFloorBytes) + (entry.externalMemoryBytes?.() ?? 0)
+  }
   for (const entry of reservations.values()) {
     total += entry.readOnly ? runtimeFloorBytes : Math.min(entry.bytes, runtimeFloorBytes)
   }
+  for (const measure of overheads.values()) total += measure()
   return total
 }
 
@@ -257,23 +262,40 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
   const child = options.child === true
   const readOnly = options.readOnly === true
 
+  const readCeiling =
+    options.readCeilingBytes ??
+    (options.budgetBytes === undefined
+      ? isolateReadCeilingBytes
+      : Math.min(
+          isolateReadCeilingBytes,
+          options.budgetBytes + (isolateReadCeilingBytes - isolateMemoryBudgetBytes),
+        ))
+
   if (child) {
-    const held = reserve(needed, true, false)
-    if (totalBytes() > budget) await evictIdleToFit(budget)
-    return held
+    const fitsChild = () => totalBytes() + needed <= readCeiling
+    if (totalBytes() + needed > budget) {
+      await evictIdleToFit(Math.max(0, Math.min(budget, readCeiling - needed)))
+    }
+    if (fitsChild()) return reserve(needed, true, false)
+    const waitMs = options.waitMs ?? 0
+    if (waitMs > 0 && waiters.size < maxDriveWaiters) {
+      const deadline = Date.now() + waitMs
+      for (let spins = 0; spins < 8; spins++) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const timedOut = await waitForChange(remaining, waiters)
+        if (totalBytes() + needed > readCeiling) {
+          await evictIdleToFit(Math.max(0, readCeiling - needed))
+        }
+        if (fitsChild()) return reserve(needed, true, false)
+        if (timedOut) break
+      }
+    }
+    throw new CapacityError()
   }
 
   if (readOnly) {
-    // Transient read/drain/backfill opens (GET /turns/:id fallback, GET /events) must NEVER be
-    // starved by long-lived active drives. They run through a dedicated concurrency semaphore gated
-    // by actual raw WASM bytes (without phantom JS/shell padding) up to readCeiling (still well
-    // below Cloudflare's 128 MiB hard limit).
     const maxReadOnly = options.maxReadOnly ?? maxConcurrentReadOnlyRuntimes
-    const readCeiling =
-      options.readCeilingBytes ??
-      (options.budgetBytes === undefined
-        ? isolateReadCeilingBytes
-        : Math.min(isolateReadCeilingBytes, options.budgetBytes + 20 * 1024 * 1024))
     const readNeeded = runtimeFloorBytes
     const fitsRead = () =>
       readOnlyCount() < maxReadOnly && rawWasmBytes() + readNeeded <= readCeiling

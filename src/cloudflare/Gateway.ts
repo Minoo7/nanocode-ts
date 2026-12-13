@@ -121,6 +121,27 @@ function catalogModel(model: string): string {
   return `anthropic/${model.replace(/-(\d+)-(\d+)$/, '-$1.$2')}`
 }
 
+async function getGatewayUrl(ai: Ai, gateway: string, provider: string): Promise<string> {
+  const opened = ai.gateway(gateway)
+  try {
+    return await opened.getUrl(provider)
+  } finally {
+    ;(opened as Partial<Disposable>)[Symbol.dispose]?.()
+  }
+}
+
+async function readJsonBody(
+  request: Request,
+): Promise<{ bodyBytes: number; query: Record<string, unknown> } | undefined> {
+  const buffer = await request.arrayBuffer()
+  const bodyBytes = buffer.byteLength
+  try {
+    return { bodyBytes, query: JSON.parse(new TextDecoder().decode(buffer)) }
+  } catch {
+    return undefined
+  }
+}
+
 async function image(
   ai: Ai,
   gateway: string,
@@ -198,35 +219,45 @@ async function model(
     if (!allowed.test(key)) continue
     headers[key] = key in headers ? headers[key] + ', ' + value : value
   }
-  const route = token === undefined ? undefined : streamedRoute(provider, dispatch.endpoint)
-  if (token !== undefined && route)
-    return relay(
-      provider,
-      firstByteMs,
-      request.signal,
-      dispatch.length ?? Number(request.headers.get('content-length') ?? NaN),
-      async (signal) =>
-        fetch((await ai.gateway(gateway).getUrl(route.provider)) + route.path, {
-          method: 'POST',
-          headers: { ...headers, 'cf-aig-authorization': 'Bearer ' + token },
-          body: request.body,
-          signal,
-        }),
+  const authHeader =
+    token !== undefined
+      ? 'Bearer ' + token
+      : (request.headers.get('cf-aig-authorization') ?? undefined)
+  const route = authHeader === undefined ? undefined : streamedRoute(provider, dispatch.endpoint)
+  const needsServiceTier = Boolean(serviceTier && route?.path === '/responses')
+  if (authHeader !== undefined && route && !needsServiceTier) {
+    const bodyBytes = dispatch.length ?? Number(request.headers.get('content-length') ?? NaN)
+    const streamHeaders: Record<string, string> = {
+      ...headers,
+      'cf-aig-authorization': authHeader,
+      ...(Number.isFinite(bodyBytes) && bodyBytes >= 0 && !('content-length' in headers)
+        ? { 'content-length': String(bodyBytes) }
+        : {}),
+    }
+    return relay(provider, firstByteMs, request.signal, bodyBytes, async (signal) =>
+      fetch((await getGatewayUrl(ai, gateway, route.provider)) + route.path, {
+        method: 'POST',
+        headers: streamHeaders,
+        body: request.body,
+        signal,
+      }),
     )
-  const body = await request.arrayBuffer()
-  let query: Record<string, unknown>
-  try {
-    query = JSON.parse(new TextDecoder().decode(body))
-  } catch {
-    return modelError(provider, 400, 'invalid_request_error', 'model request body is not JSON')
   }
-  if (provider === 'claude' && typeof query.model !== 'string')
+  const parsed = await readJsonBody(request)
+  if (!parsed)
+    return modelError(provider, 400, 'invalid_request_error', 'model request body is not JSON')
+  const { bodyBytes } = parsed
+  let pendingQuery: Record<string, unknown> | undefined = parsed.query
+  if (provider === 'claude' && typeof pendingQuery.model !== 'string')
     return modelError(provider, 400, 'invalid_request_error', 'model request names no model')
   if (provider === 'codex' && /\/images\/(?:generations|edits)$/.test(dispatch.endpoint))
-    return image(ai, gateway, query, request.signal)
+    return image(ai, gateway, pendingQuery, request.signal)
+  const meta = shape(pendingQuery)
   const countTokens =
     provider === 'claude' && new URL(dispatch.endpoint).pathname.endsWith('/count_tokens')
   const start = async (signal: AbortSignal): Promise<Response> => {
+    const query = pendingQuery!
+    pendingQuery = undefined
     if (provider === 'claude') {
       if (countTokens) {
         const gatewayRun = ai.gateway(gateway)
@@ -287,8 +318,8 @@ async function model(
         status: 504,
         first_byte_timeout_ms: firstByteMs,
         waited_ms: Date.now() - started,
-        body_bytes: body.byteLength,
-        ...shape(query),
+        body_bytes: bodyBytes,
+        ...meta,
       }),
     )
     return response
@@ -303,8 +334,8 @@ async function model(
       provider,
       transport: provider === 'claude' && !countTokens ? 'unified' : 'gateway',
       status: upstream.status,
-      body_bytes: body.byteLength,
-      ...shape(query),
+      body_bytes: bodyBytes,
+      ...meta,
     }),
   )
   return new Response(first.reader ? replay(first.first, first.reader) : upstream.body, {
@@ -323,10 +354,24 @@ function streamedRoute(
       path: pathname.endsWith('/count_tokens') ? '/v1/messages/count_tokens' : '/v1/messages',
       provider: 'anthropic',
     }
-  if (provider === 'codex' && pathname.endsWith('/responses/compact'))
-    return { path: '/responses/compact', provider: 'openai' }
-  if (provider === 'codex' && pathname.endsWith('/responses'))
-    return { path: '/responses', provider: 'openai' }
+  if (provider === 'codex') {
+    if (pathname.endsWith('/responses/compact'))
+      return { path: '/responses/compact', provider: 'openai' }
+    if (pathname.endsWith('/responses')) return { path: '/responses', provider: 'openai' }
+    if (pathname.endsWith('/chat/completions'))
+      return { path: '/v1/chat/completions', provider: 'workers-ai' }
+    return undefined
+  }
+  if (provider === 'pi') {
+    if (pathname.endsWith('/count_tokens'))
+      return { path: '/v1/messages/count_tokens', provider: 'anthropic' }
+    if (pathname.endsWith('/messages')) return { path: '/v1/messages', provider: 'anthropic' }
+    if (pathname.endsWith('/responses/compact'))
+      return { path: '/responses/compact', provider: 'openai' }
+    if (pathname.endsWith('/responses')) return { path: '/responses', provider: 'openai' }
+    if (pathname.endsWith('/chat/completions'))
+      return { path: '/v1/chat/completions', provider: 'workers-ai' }
+  }
   return undefined
 }
 

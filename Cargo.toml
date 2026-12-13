@@ -125,32 +125,29 @@ opt-level = "z"
 [profile.front]
 inherits = "wasm"
 
-[profile.front.package.djs-core]
-opt-level = 3
-
 [profile.front.package.memchr]
 opt-level = 3
 
 [profile.front.package.nanocode-compression]
-opt-level = 3
+opt-level = "z"
 
 [profile.front.package.nanocode-digest]
-opt-level = 3
+opt-level = "z"
 
 [profile.front.package.nanocode-gatelog]
-opt-level = 3
+opt-level = "z"
 
 [profile.front.package.nanocode-gates]
-opt-level = "s"
+opt-level = "z"
 
 [profile.front.package.nanocode-sys]
-opt-level = 3
+opt-level = "z"
 
 [profile.front.package.nanocode-zstd]
-opt-level = 3
+opt-level = "z"
 
 [profile.front.package.serde_json]
-opt-level = "s"
+opt-level = "z"
 
 [profile.gates]
 inherits = "wasm"
@@ -159,22 +156,22 @@ inherits = "wasm"
 opt-level = 3
 
 [profile.gates.package.nanocode-digest]
-opt-level = 3
+opt-level = "z"
 
 [profile.gates.package.nanocode-gatelog]
-opt-level = 3
+opt-level = "z"
 
 [profile.gates.package.nanocode-gates]
-opt-level = "s"
+opt-level = "z"
 
 [profile.gates.package.nanocode-sys]
-opt-level = 3
+opt-level = "z"
 
 [profile.gates.package.nanocode-zstd]
-opt-level = 3
+opt-level = "z"
 
 [profile.gates.package.serde_json]
-opt-level = "s"
+opt-level = "z"
 
 [profile.wasm.package.djs-core]
 opt-level = 3
