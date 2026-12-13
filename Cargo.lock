@@ -31,32 +31,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "djs-core"
-version = "0.0.0"
-dependencies = [
- "djs-libm",
-]
-
-[[package]]
-name = "djs-embed"
-version = "0.1.1"
-dependencies = [
- "djs-core",
- "djs-prelude",
-]
-
-[[package]]
-name = "djs-libm"
-version = "0.0.0"
-
-[[package]]
-name = "djs-prelude"
-version = "0.0.0"
-dependencies = [
- "djs-core",
-]
-
-[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -616,10 +590,10 @@ dependencies = [
 name = "nanocode-code-mode-engine"
 version = "1.0.0"
 dependencies = [
- "djs-embed",
  "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",
+ "nanocode-djs-embed",
  "nanocode-executor",
  "nanocode-platform",
  "nanocode-sync",
@@ -676,6 +650,32 @@ dependencies = [
  "nanocode-board",
  "nanocode-dispatch",
  "nanocode-platform",
+]
+
+[[package]]
+name = "nanocode-djs-core"
+version = "1.0.0"
+dependencies = [
+ "nanocode-djs-libm",
+]
+
+[[package]]
+name = "nanocode-djs-embed"
+version = "1.0.0"
+dependencies = [
+ "nanocode-djs-core",
+ "nanocode-djs-prelude",
+]
+
+[[package]]
+name = "nanocode-djs-libm"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-djs-prelude"
+version = "1.0.0"
+dependencies = [
+ "nanocode-djs-core",
 ]
 
 [[package]]
@@ -1056,7 +1056,7 @@ dependencies = [
 name = "nanocode-sys"
 version = "1.0.0"
 dependencies = [
- "djs-libm",
+ "nanocode-djs-libm",
 ]
 
 [[package]]
