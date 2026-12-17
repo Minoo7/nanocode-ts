@@ -29,10 +29,39 @@ export declare namespace adaptiveMaxTokens {
   }
 }
 
+export function endpoint(baseUrl: string, path: string): string {
+  const cleanBase = baseUrl.replace(/\/+$/, '')
+  const cleanPath = path.startsWith('/') ? path : '/' + path
+  return cleanBase + cleanPath
+}
+
+export function isMaxDepositError(message: string): boolean {
+  return /maxDeposit|max.?deposit/i.test(message)
+}
+
 export function isPaymentError(message: string): boolean {
   return /challenge|payment|402|insufficient|balance|funds|method found|maxDeposit|max.?deposit|deposit|voucher|channel/i.test(
     message,
   )
+}
+
+export type InferenceProvider = {
+  readonly baseUrl: string
+  readonly id: string
+  readonly models?: readonly string[] | undefined
+  readonly protocol: 'anthropic' | 'auto' | 'openai'
+}
+
+export function normalizeBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
 }
 
 export function mergeChannel(existing: string | null, incoming: string): string {

@@ -318,19 +318,30 @@ export class HandRelay extends DurableObject {
         start = 1
       }
       if (start < decoded.length) {
-        const rest = decoded.slice(start)
-        for (const brain of this.ctx.getWebSockets('brain'))
-          if (this.#isCataloged(brain)) {
-            this.#sendEncoded(brain, rest)
-          }
+        const rest = await this.onHandFrames(decoded.slice(start))
+        if (rest.length > 0) {
+          for (const brain of this.ctx.getWebSockets('brain'))
+            if (this.#isCataloged(brain)) {
+              this.#sendEncoded(brain, rest)
+            }
+        }
       }
       return
     }
     if (!this.#isCataloged(socket)) return
+    const forwarded = await this.onBrainFrames(decoded)
     const hand = this.#hand()
-    if (hand) {
-      this.#sendEncoded(hand, decoded)
+    if (hand && forwarded.length > 0) {
+      this.#sendEncoded(hand, forwarded)
     }
+  }
+
+  protected onBrainFrames(frames: readonly string[]): Promise<readonly string[]> | readonly string[] {
+    return frames
+  }
+
+  protected onHandFrames(frames: readonly string[]): Promise<readonly string[]> | readonly string[] {
+    return frames
   }
 
   override async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
