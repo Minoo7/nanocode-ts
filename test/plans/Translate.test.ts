@@ -357,4 +357,26 @@ test('anthropicToResponsesStream emits response.incomplete on max_tokens and res
     failedEvents.some((entry) => entry.event === 'response.completed'),
     false,
   )
+
+  const truncatedUpstream = makeSseResponse([
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_4","usage":{"input_tokens":15,"output_tokens":1}}}\n\n',
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}\n\n',
+  ])
+  const truncatedEvents = parseSse(
+    await Translate.anthropicToResponsesStream(truncatedUpstream, {
+      model: 'claude-opus-5-5',
+      responseId: 'resp_trunc',
+    }).text(),
+  )
+  const truncFailed = truncatedEvents.find((entry) => entry.event === 'response.failed')
+  assert.ok(truncFailed)
+  assert.deepEqual((truncFailed.data['response'] as Record<string, unknown>)['error'], {
+    code: 'stream_truncated',
+    message: 'Upstream Anthropic stream ended before message_stop',
+  })
+  assert.equal(
+    truncatedEvents.some((entry) => entry.event === 'response.completed'),
+    false,
+  )
 })

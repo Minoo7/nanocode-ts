@@ -137,6 +137,7 @@ export function anthropicToResponsesStream(
   let created = false
   let failed = false
   let finished = false
+  let seenMessageStop = false
   let inputTokens = 0
   let nextOutputIndex = 0
   let outputTokens = 0
@@ -431,6 +432,7 @@ export function anthropicToResponsesStream(
     }
 
     if (kind === 'message_stop') {
+      seenMessageStop = true
       finishResponse(controller)
       return
     }
@@ -469,6 +471,31 @@ export function anthropicToResponsesStream(
       if (trailing.startsWith('data:')) {
         const data = trailing.slice('data:'.length).trim()
         if (data && data !== '[DONE]') handleEvent(controller, data)
+      }
+      if (!seenMessageStop && !failed) {
+        failed = true
+        ensureCreated(controller)
+        closeAllBlocks(controller)
+        emit(controller, 'response.failed', {
+          response: {
+            error: {
+              code: 'stream_truncated',
+              message: 'Upstream Anthropic stream ended before message_stop',
+            },
+            id: responseId,
+            model: options.model,
+            object: 'response',
+            output: outputItems,
+            status: 'failed',
+            usage: {
+              input_tokens: inputTokens,
+              output_tokens: outputTokens,
+              total_tokens: inputTokens + outputTokens,
+            },
+          },
+          type: 'response.failed',
+        })
+        return
       }
       finishResponse(controller)
     },
