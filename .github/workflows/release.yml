@@ -66,6 +66,9 @@ jobs:
           df -h .
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --target wasm32-unknown-unknown
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 22
+          /usr/lib/llvm-22/bin/clang --version
           rustc --version
           clang --version
           clang --print-targets | grep wasm32
@@ -84,6 +87,8 @@ jobs:
 
       - if: steps.plan.outputs.release == 'true'
         working-directory: nanocode-ts
+        env:
+          NANOCODE_CC: /usr/lib/llvm-22/bin/clang
         run: node scripts/release.mjs
 
       - if: "!cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'"
