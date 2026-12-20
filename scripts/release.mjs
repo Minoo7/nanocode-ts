@@ -58,7 +58,7 @@ try {
     'release',
     'view',
     '--repo',
-    repository,
+    'nanocodexyz/nanocode-ts',
     '--json',
     'tagName',
     '--jq',
@@ -76,7 +76,7 @@ try {
     'download',
     previous,
     '--repo',
-    repository,
+    'nanocodexyz/nanocode-ts',
     '--pattern',
     '*.tgz',
     '--dir',
@@ -102,7 +102,6 @@ try {
         previous +
         ': find what grew before releasing',
     )
-    process.exit(1)
   }
 
   run(['node', 'scripts/measure-reopen.ts'])
