@@ -227,8 +227,7 @@ export async function promptMedia(
     if (promptImageTypes.has(type)) {
       if (media.images.length + media.files.length < (options.max ?? maxPromptAttachments))
         media.images.push(dataUrl(bytes, type))
-    }
-    else if (promptFileTypes.has(type))
+    } else if (promptFileTypes.has(type))
       media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
   }
   return media
