@@ -3389,6 +3389,7 @@ async function create(
     async speculate(
       cold: Cold,
       input: {
+        files?: Contracts.PromptFile[]
         images?: string[]
         instruction_revision?: number
         prompt: string
@@ -3399,7 +3400,8 @@ async function create(
       const dispatch = state.options.dispatch
       const engine = state.resumeEngine ?? state.engine
       const resend = hostOptions.log_retained_turns
-      if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
+      if (!dispatch || !engine.resume || resend === undefined) return
+      if (input.images?.length || input.files?.length) return
       if (input.instruction_revision !== undefined) return
       const started = performance.now()
       const rendered = (() => {
@@ -4185,6 +4187,7 @@ async function create(
         request_id: string
         prompt: string
         images?: string[]
+        files?: Contracts.PromptFile[]
         hand?: string
         instruction_revision?: number
         metadata: unknown

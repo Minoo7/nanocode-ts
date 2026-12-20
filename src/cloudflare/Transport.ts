@@ -282,7 +282,7 @@ export function create(options: create.Options): create.ReturnType {
       const body = JSON.stringify({
         request_id: requestId,
         prompt: ClientTransport.prompt(prompt, { attachments }),
-        ...(images(attachments).length ? { images: images(attachments) } : {}),
+        ...inline(attachments),
         provider: model.provider,
         model: model.model,
         ...(model.thinking ? { thinking: model.thinking } : {}),
@@ -310,8 +310,15 @@ export function create(options: create.Options): create.ReturnType {
     }
   }
 
-  const images = (attachments: readonly ClientTransport.Attachment[]) =>
-    attachments.filter((item) => item.type.startsWith('image/')).map((item) => item.path)
+  const inline = (attachments: readonly ClientTransport.Attachment[]) => {
+    const images = attachments
+      .filter((item) => item.type.startsWith('image/'))
+      .map((item) => item.path)
+    const files = attachments
+      .filter((item) => item.type === 'application/pdf')
+      .map((item) => item.path)
+    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+  }
 
   const failure = async (response: Response) => {
     const body = await response.text()
