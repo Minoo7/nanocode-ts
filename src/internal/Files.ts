@@ -213,7 +213,7 @@ export type PromptMedia = { images: string[]; files: PromptFile[] }
 export async function promptMedia(
   fs: FileSystem,
   paths: unknown,
-  options: Options = {},
+  options: Options & { max?: number } = {},
 ): Promise<PromptMedia> {
   const media: PromptMedia = { images: [], files: [] }
   if (!Array.isArray(paths)) return media
@@ -224,7 +224,10 @@ export async function promptMedia(
     if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes)) continue
     const bytes = await fs.read(path)
     const type = sniff(bytes)
-    if (promptImageTypes.has(type)) media.images.push(dataUrl(bytes, type))
+    if (promptImageTypes.has(type)) {
+      if (media.images.length + media.files.length < (options.max ?? maxPromptAttachments))
+        media.images.push(dataUrl(bytes, type))
+    }
     else if (promptFileTypes.has(type))
       media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
   }
