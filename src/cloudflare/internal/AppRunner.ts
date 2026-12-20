@@ -834,10 +834,20 @@ export function invalidTurn(
     const paths = input[key]
     if (
       paths !== undefined &&
-      (!Array.isArray(paths) || paths.length > 8 || paths.some((path) => typeof path !== 'string'))
+      (!Array.isArray(paths) || paths.some((path) => typeof path !== 'string'))
     )
-      return json({ error: key + ' must be at most 8 workspace paths' }, 400)
+      return json({ error: key + ' must be workspace paths' }, 400)
   }
+  const attachments =
+    ((input.images as readonly string[] | undefined)?.length ?? 0) +
+    ((input.files as readonly string[] | undefined)?.length ?? 0)
+  if (attachments > Files.maxPromptAttachments)
+    return json(
+      {
+        error: `images and files take at most ${Files.maxPromptAttachments} workspace paths together`,
+      },
+      400,
+    )
   return undefined
 }
 

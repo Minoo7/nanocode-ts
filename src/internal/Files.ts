@@ -213,12 +213,11 @@ export type PromptMedia = { images: string[]; files: PromptFile[] }
 export async function promptMedia(
   fs: FileSystem,
   paths: unknown,
-  options: Options & { max?: number } = {},
+  options: Options = {},
 ): Promise<PromptMedia> {
   const media: PromptMedia = { images: [], files: [] }
   if (!Array.isArray(paths)) return media
   for (const raw of paths) {
-    if (media.images.length + media.files.length >= (options.max ?? maxPromptAttachments)) break
     if (typeof raw !== 'string') continue
     const path = resolve(raw, options.root)
     const stat = path ? await fs.stat(path).catch(() => null) : null

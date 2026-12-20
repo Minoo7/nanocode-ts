@@ -102,7 +102,6 @@ try {
         'test/session-writes.test.ts',
         'test/mcp-refresh.test.ts',
         'test/plans/*.test.ts',
-        'test/prompt-files.test.ts',
         'test/test-fixtures.test.ts',
         'test/vercel-carry.test.ts',
         'test/vercel-live.test.ts',

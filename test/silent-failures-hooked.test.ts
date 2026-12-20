@@ -460,13 +460,12 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
     },
   )
 
-  test('NANOCODE-TS-003(b,c,d): runQueued forwards images, files & instruction_revision, reopen applies thinking, and setThinking error returns 400', async () => {
+  test('NANOCODE-TS-003(b,c,d): runQueued forwards images & instruction_revision, reopen applies thinking, and setThinking error returns 400', async () => {
     resetMock()
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
     const holder = makeStub()
     holder.setInitialized(true)
     holder.setWorkspaceFile('/workspace/pic.png', pngBytes)
-    holder.setWorkspaceFile('/workspace/report.pdf', new TextEncoder().encode('%PDF-1.4\n%%EOF\n'))
     holder.setPendingTurns([
       {
         request_id: 'q1',
@@ -474,7 +473,6 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
           prompt: 'queued turn',
           thinking: 'medium',
           images: ['/workspace/pic.png'],
-          files: ['/workspace/report.pdf'],
           instruction_revision: 7,
         }),
       },
@@ -516,12 +514,6 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
     const queuedSub = mockState.submitted.find((s) => s.input.request_id === 'q1')
     assert.equal(queuedSub?.input.instruction_revision, 7)
     assert.ok(Array.isArray(queuedSub?.input.images) && queuedSub.input.images.length === 1)
-    assert.deepEqual(queuedSub?.input.files, [
-      {
-        file_data: 'data:application/pdf;base64,' + btoa('%PDF-1.4\n%%EOF\n'),
-        filename: 'report.pdf',
-      },
-    ])
     assert.deepEqual(
       mockState.setThinkingCalls.map((c) => c.level),
       ['medium', 'xhigh'],

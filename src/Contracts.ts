@@ -352,7 +352,6 @@ export type TurnView = {
   metadata: unknown
 }
 
-/** A document sent whole to the model with a prompt, as a base64 data URL. */
 export type PromptFile = { file_data: string; filename?: string }
 
 export type Submitted =
