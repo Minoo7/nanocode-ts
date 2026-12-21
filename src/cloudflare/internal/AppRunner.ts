@@ -1705,16 +1705,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     descriptor: App.SessionDescriptor,
     fs: () => SqlFileSystem.SqlFileSystem,
   ): Promise<{ images?: string[]; files?: Contracts.PromptFile[] }> {
-    const paths = [input.images, input.files].flatMap((list) => (Array.isArray(list) ? list : []))
+    const imagesRequested = Array.isArray(input.images) && input.images.length > 0
+    const filesRequested = Array.isArray(input.files) && input.files.length > 0
     if (
       app.workspace === false ||
-      paths.length === 0 ||
+      (!imagesRequested && !filesRequested) ||
       (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
     )
       return {}
-    const { images, files } = await Files.promptMedia(fs(), paths, {
-      root: app.workspace?.cwd ?? '/workspace',
-    })
+    const { images, files } = await Files.promptMedia(
+      fs(),
+      { images: input.images, files: input.files },
+      { root: app.workspace?.cwd ?? '/workspace' },
+    )
     return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
   }
 

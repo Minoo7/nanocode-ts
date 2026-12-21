@@ -212,23 +212,27 @@ export type PromptMedia = { images: string[]; files: PromptFile[] }
 
 export async function promptMedia(
   fs: FileSystem,
-  paths: unknown,
+  paths: { images?: unknown; files?: unknown },
   options: Options & { max?: number } = {},
 ): Promise<PromptMedia> {
   const media: PromptMedia = { images: [], files: [] }
-  if (!Array.isArray(paths)) return media
-  for (const raw of paths) {
-    if (typeof raw !== 'string') continue
-    const path = resolve(raw, options.root)
-    const stat = path ? await fs.stat(path).catch(() => null) : null
-    if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes)) continue
-    const bytes = await fs.read(path)
-    const type = sniff(bytes)
-    if (promptImageTypes.has(type)) {
-      if (media.images.length + media.files.length < (options.max ?? maxPromptAttachments))
-        media.images.push(dataUrl(bytes, type))
-    } else if (promptFileTypes.has(type))
-      media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+  const max = options.max ?? maxPromptAttachments
+  for (const kind of ['images', 'files'] as const) {
+    const list = paths[kind]
+    if (!Array.isArray(list)) continue
+    for (const raw of list) {
+      if (media.images.length + media.files.length >= max) return media
+      if (typeof raw !== 'string') continue
+      const path = resolve(raw, options.root)
+      const stat = path ? await fs.stat(path).catch(() => null) : null
+      if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes))
+        continue
+      const bytes = await fs.read(path)
+      const type = sniff(bytes)
+      if (kind === 'images' && promptImageTypes.has(type)) media.images.push(dataUrl(bytes, type))
+      if (kind === 'files' && promptFileTypes.has(type))
+        media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+    }
   }
   return media
 }
